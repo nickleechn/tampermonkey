@@ -41,6 +41,38 @@ preload, in new and stored records; where a navigation came from under each
 returns null or throws; and Part 7 watching only media that starts empty, with no
 forced layout. 29 of those 49 fail against the first 4.3.0 commit (`9b66f859`).
 
+5.0.0 adds 30 checks on the site layer (Part 10). The env now takes a `host` and
+a `search`. It records `location.replace`/`assign` and `replaceState`, which
+moves the URL as a browser does. `$QS_SCRIPT` runs another build. The checks:
+
+- **Host gating.** Every lookalike or sibling service gets nothing:
+  `amazonaws.com`, `amazon-adsystem.com`, `aws.amazon.com`,
+  `amazon.com.au.evil.test` and `youtube.com.evil.test`.
+- **Amazon links.** All six Amazon product-link shapes seen on amazon.com.au
+  become `/dp/<ASIN>`, keeping `th`/`psc`/`smid` and the hash. Canonical,
+  cart, search, checkout, cross-origin and off-site `/sspa/click` links are
+  left alone.
+- **Order against Part 4.** Firing window capture before document listeners,
+  as the browser does, Part 4 warms the canonical URL.
+- **Product pages.** A product page is renamed at document-start without
+  marking Amazon an SPA.
+- **Shorts.** A Short is replaced with the watch page on a direct load (www
+  and m.), on a click (ahead of the router; modified, middle and
+  already-handled clicks pass through), and on an in-page route.
+- **CrystalClear injection.** CrystalClear goes into YouTube's page world
+  exactly once, and never into live chat.
+- **Per-site switch.** It turns off the redirect, the CSS and CrystalClear.
+  It sits in the menu only on a matched site, and survives "Forget this site".
+- **Status.** It names the site tweaks, and the zero-hit hint names Chrome's
+  preloading holdback and `--disable-features=PreloadingConfig`.
+- **Early injection.** Before `<html>` exists, the site style waits for it
+  and goes in once.
+
+Against 4.3.0, 15 of the first 23 fail. The other 8 are refusals that 4.3.0
+makes by doing nothing. The suite then stops at the per-site switch, which
+4.3.0 doesn't have. Each new guard was also mutation-checked: removing it fails
+at least one check.
+
 No browser required.
 
 ## `quicksilver-safari-behaviour.js` — headless, current
@@ -143,7 +175,24 @@ No browser required.
 node test/crystalclear-behaviour.js
 ```
 
-Evaluates `CyrstalClear.js` against a stubbed DOM, with a virtual clock behind
+Since Quicksilver 5.0.0, CrystalClear ships inside `Quicksilver.js`, which
+injects it into YouTube's page world. By default the suite runs `Quicksilver.js`
+at document-start on a watch page and takes the script it injects. Every check
+below then runs against that script, so the copy users get is the copy tested.
+Six checks cover the injection itself:
+
+- exactly one self-invoking `crystalClearPageWorld` script on a watch page, and
+  on every other YouTube page, so it is already in place before an in-page hop
+  to a watch page
+- nothing off YouTube, lookalike hosts included
+- nothing with the per-site switch off
+- nothing in live chat
+
+`CyrstalClear.js` 2.1 is a stub that does nothing. `$CC_SCRIPT` pointed at
+`CyrstalClear.js` from 2.0 or earlier runs it standalone, as before; 2.0 still
+passes all 112 of its checks.
+
+Evaluates the script against a stubbed DOM, with a virtual clock behind
 both timers and `Date.now()`, and asserts what 2.0 rests on, read out of YouTube's
 own player (`base.js` 11a45ffb) and checked against it: the two AV1 flags reach
 every player config whichever side of the page's `var ytcfg` the script lands on;
@@ -155,7 +204,9 @@ YouTube's current shape and never ages out; and the frame and stall guards step
 down one level, measure only what they should, and remember what they should.
 
 `$CC_SCRIPT` runs another build, e.g. 1.1, to see what it fails. Removing each
-guard from the script in turn fails at least one check.
+guard from the script in turn fails at least one check. The two header checks
+read Quicksilver's header for a Quicksilver build: `@run-at document-start`,
+`@grant GM_addElement`, and its own update URL.
 
 The stubs can't show what the real player does. These came from Chromium 156
 against real YouTube, and are in the 2.0 pull request rather than in a test,

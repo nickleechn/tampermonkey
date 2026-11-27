@@ -43,10 +43,16 @@ const FAST = { effectiveType: '4g', rtt: 80, downlink: 10, saveData: false };
 const MODERATE = { effectiveType: '3g', rtt: 300, downlink: 1.5, saveData: false };
 const SLOW = { effectiveType: '2g', rtt: 900, downlink: 0.2, saveData: false };
 const SAVE_DATA = { effectiveType: '4g', rtt: 80, downlink: 10, saveData: true };
-const SCRIPT_VERSION = (fs.readFileSync(path.join(__dirname, '..', 'Quicksilver.js'), 'utf8')
+// $QS_SCRIPT runs another build, e.g. an older release, to see what it fails.
+const SCRIPT_PATH = process.env.QS_SCRIPT || path.join(__dirname, '..', 'Quicksilver.js');
+const SCRIPT_VERSION = (fs.readFileSync(SCRIPT_PATH, 'utf8')
     .match(/@version\s+(\S+)/) || [])[1];
 
-function build({ gm = {}, referrer = '', pathname = '/article', navigationApi = true, anchors = 17, navEntries = [], prerendering = false, speculation = true, localStorageSeed = {}, connection = FAST, topFrame = true, viewport = { width: 1280, dpr: 2 }, trustedTypesEnforced = false, chromeVersion = 154, softNav = false, bareDocument = false, activation = null, gmAddElement = null } = {}) {
+function build({ gm = {}, referrer = '', pathname = '/article', navigationApi = true, anchors = 17, navEntries = [], prerendering = false, speculation = true, localStorageSeed = {}, connection = FAST, topFrame = true, viewport = { width: 1280, dpr: 2 }, trustedTypesEnforced = false, chromeVersion = 154, softNav = false, bareDocument = false, activation = null, gmAddElement = null, host = 'site.test', search = '' } = {}) {
+    const origin = 'https://' + host;
+    const replaced = [];
+    const assigned = [];
+    const historyCalls = [];
     const winListeners = new Map();
     const docListeners = new Map();
     const navListeners = new Map();
@@ -93,7 +99,18 @@ function build({ gm = {}, referrer = '', pathname = '/article', navigationApi = 
         removeEventListener() {}, dispatchEvent: () => true
     };
 
-    const history = { pushState() {}, replaceState() {} };
+    // replaceState moves the URL, as it does in a browser; pushState is left
+    // to the tests that drive routes themselves.
+    const history = {
+        state: null,
+        pushState() {},
+        replaceState(state, title, url) {
+            historyCalls.push(url);
+            if (!url) return;
+            const next = new URL(url, sandbox.location.href);
+            Object.assign(sandbox.location, { href: next.href, pathname: next.pathname, search: next.search, hash: next.hash });
+        }
+    };
 
     const lsMap = new Map(Object.entries(localStorageSeed));
     const sandbox = {
@@ -103,7 +120,10 @@ function build({ gm = {}, referrer = '', pathname = '/article', navigationApi = 
             setItem: (k, v) => lsMap.set(k, String(v)),
             removeItem: k => lsMap.delete(k)
         },
-        location: { href: 'https://site.test' + pathname, origin: 'https://site.test', pathname, search: '', protocol: 'https:' },
+        location: {
+            href: origin + pathname + search, origin, pathname, search, hash: '', protocol: 'https:', hostname: host,
+            replace: u => replaced.push(u), assign: u => assigned.push(u)
+        },
         navigator: {
             userAgent: 'Mozilla/5.0 Chrome/' + chromeVersion + '.0.0.0 Safari/537.36',
             userAgentData: { brands: [{ brand: 'Google Chrome', version: String(chromeVersion) }] },
@@ -133,7 +153,7 @@ function build({ gm = {}, referrer = '', pathname = '/article', navigationApi = 
         },
         HTMLScriptElement: { supports: () => speculation },
         CSSFontFaceRule: class {}, CSS: { supports: () => true },
-        URL, Element: class {},
+        URL, URLSearchParams, Element: class {},
         innerWidth: viewport.width, devicePixelRatio: viewport.dpr, innerHeight: 900,
         setTimeout, clearTimeout, setInterval, clearInterval,
         requestAnimationFrame: fn => setTimeout(fn, 0),
@@ -161,11 +181,11 @@ function build({ gm = {}, referrer = '', pathname = '/article', navigationApi = 
     }
 
     vm.createContext(sandbox);
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'Quicksilver.js'), 'utf8'),
+    vm.runInContext(fs.readFileSync(SCRIPT_PATH, 'utf8'),
         sandbox, { filename: 'Quicksilver.js' });
 
     return {
-        head, store, menu, alerts, sandbox,
+        head, store, menu, alerts, sandbox, replaced, assigned, historyCalls,
         emitLcp: entry => fire(perfObservers, 'largest-contentful-paint', { getEntries: () => [entry] }),
         emitEntry: (type, entry) => fire(perfObservers, type, { getEntries: () => [entry] }),
         // Clicks a link without navigating, as a router does before its data arrives.
@@ -200,7 +220,7 @@ function build({ gm = {}, referrer = '', pathname = '/article', navigationApi = 
             // currententrychange after it.
             if (navigationApi) fire(navListeners, 'navigate', { navigationType });
             sandbox.location.pathname = p;
-            sandbox.location.href = 'https://site.test' + p;
+            sandbox.location.href = origin + p;
             if (navigationApi) fire(navListeners, 'currententrychange', { navigationType });
             else if (push) sandbox.history.pushState({}, '', p);
             else sandbox.history.replaceState({}, '', p);
@@ -211,7 +231,7 @@ function build({ gm = {}, referrer = '', pathname = '/article', navigationApi = 
             fire(navListeners, 'navigate', { navigationType: 'push' });
             return () => {
                 sandbox.location.pathname = p;
-                sandbox.location.href = 'https://site.test' + p;
+                sandbox.location.href = origin + p;
                 fire(navListeners, 'currententrychange', { navigationType: 'push' });
             };
         },
@@ -1321,6 +1341,178 @@ const transOf = h => JSON.parse(h.store.get('tm-qs-transitions::https://site.tes
 
     }
 
+    {
+    // ---- 5.0.0: site layer -----------------------------------------------------
+    // Everything an element can be added through, so a test sees styles and
+    // page-world scripts whichever path they took.
+    const capture = () => {
+        const added = [];
+        const fn = (parent, tag, attrs) => {
+            const el = makeEl(tag);
+            Object.assign(el, attrs);
+            added.push({ tag, attrs });
+            parent.appendChild(el);
+            return el;
+        };
+        fn.added = added;
+        fn.styles = () => added.filter(a => a.tag === 'style').map(a => a.attrs.textContent);
+        fn.pageScripts = () => added.filter(a => a.tag === 'script' && a.attrs.type !== 'speculationrules').map(a => a.attrs.textContent);
+        return fn;
+    };
+    const siteBuild = (host, opts = {}) => {
+        const gmAddElement = capture();
+        const env = build(Object.assign({ host, gmAddElement }, opts));
+        env.cap = gmAddElement;
+        return env;
+    };
+    const linkOn = (env, href) => {
+        const link = {
+            href: new URL(href, env.sandbox.location.href).href, attrs: { href }, target: '', rel: '',
+            getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+            setAttribute(k, v) { this.attrs[k] = v; if (k === 'href') this.href = new URL(v, env.sandbox.location.href).href; }
+        };
+        const target = Object.assign(Object.create(env.sandbox.Element.prototype), { closest: () => link });
+        return { link, target };
+    };
+
+    // Host gating: anchored, so a lookalike or a sibling service gets nothing.
+    const styled = host => siteBuild(host).cap.styles().join('\n');
+    check('Amazon AU and US get the Amazon tweaks', styled('www.amazon.com.au').includes('AdHolder') && styled('www.amazon.com').includes('AdHolder'));
+    const lookalikes = ['amazonaws.com', 'www.amazon-adsystem.com', 'aws.amazon.com', 'www.amazon.com.au.evil.test',
+        'youtube.com.evil.test', 'notyoutube.com', 'ithome.com.cn', 'site.test'];
+    const leaked = lookalikes.filter(h => styled(h) !== '');
+    check('lookalikes and sibling services get nothing', leaked.length === 0, leaked.join(',') || 'none');
+    check('rednote and xiaohongshu get the login-wall fix',
+        styled('www.rednote.com').includes('xhs-login-card') && styled('www.xiaohongshu.com').includes('xhs-login-card'));
+    check('IT之家 gets its tweaks', styled('www.ithome.com').includes('down_app'));
+    check('the rednote fix restores scrolling only while the login card exists',
+        /html:has\(\.xhs-login-card\), body:has\(\.xhs-login-card\) \{ overflow: auto !important; \}/.test(styled('www.rednote.com')));
+
+    // Amazon: every product link shape becomes /dp/<ASIN>.
+    const amz = siteBuild('www.amazon.com.au', { pathname: '/s', search: '?k=usb+c+cable' });
+    const rewrite = (href, type = 'pointerover') => {
+        const { link, target } = linkOn(amz, href);
+        amz.fireWin(type, { target, button: 0 });
+        return link.getAttribute('href');
+    };
+    const shapes = [
+        ['/UGREEN-Extension/dp/B08NTCD6VQ/ref=sr_1_5_pp?dib=eyJ2&dib_tag=se&keywords=usb&qid=1&sr=8-5', 'https://www.amazon.com.au/dp/B08NTCD6VQ'],
+        ['/gp/product/B0GNCPWJH9/ref=ewc_pr_img_1', 'https://www.amazon.com.au/dp/B0GNCPWJH9'],
+        ['/sspa/click?ie=UTF8&spc=MTo0&url=%2FAmazon-Basics%2Fdp%2FB07CWNJLQ8%2Fref%3Dsr_1_1_sspa%3Fpsc%3D1', 'https://www.amazon.com.au/dp/B07CWNJLQ8?psc=1'],
+        ['/Some-Title/dp/B0DPKLYCLK/ref=x?th=1&smid=A1B2C3&keywords=k', 'https://www.amazon.com.au/dp/B0DPKLYCLK?th=1&smid=A1B2C3'],
+        ['/Some-Title/dp/B0DPKLYCLK/ref=cm_cr#customerReviews', 'https://www.amazon.com.au/dp/B0DPKLYCLK#customerReviews'],
+        ['https://www.amazon.com.au/gp/aw/d/0141439513/ref=mw', 'https://www.amazon.com.au/dp/0141439513']
+    ];
+    const wrong = shapes.filter(([from, to]) => rewrite(from) !== to).map(([from]) => from.slice(0, 30));
+    check('each product link shape becomes /dp/<ASIN>, keeping variation, seller and hash', wrong.length === 0, wrong.join(' | ') || 'all six');
+    const untouched = ['/dp/B0DPKLYCLK', '/gp/cart/view.html?ref_=nav_cart', '/s?k=usb', '/gp/buy/spc/handlers/display.html',
+        'https://sponsored-ads.amazon.com.au/clk?p=eAFVj19', 'https://www.amazon.com/dp/B0DPKLYCLK/ref=x',
+        '/sspa/click?ie=UTF8&url=https%3A%2F%2Fevil.test%2Fdp%2FB0DPKLYCLK'];
+    const touched = untouched.filter(h => rewrite(h) !== h);
+    check('canonical, cart, search, checkout, cross-origin and off-site redirects are left alone', touched.length === 0, touched.join(' | ') || 'none');
+    check('focus and pointerdown rewrite too',
+        rewrite('/A/dp/B08NTCD6VQ/ref=sr_1_2', 'focusin') === 'https://www.amazon.com.au/dp/B08NTCD6VQ'
+        && rewrite('/A/dp/B08NTCD6VQ/ref=sr_1_3', 'pointerdown') === 'https://www.amazon.com.au/dp/B08NTCD6VQ');
+
+    // The browser runs window capture before document listeners, so Part 4
+    // warms the clean URL. The stub fires them in that order.
+    amz.domReady();
+    await wait(20);
+    const pressed = linkOn(amz, '/UGREEN-Extension/dp/B08NTCD6VQ/ref=sr_1_5_pp?dib=eyJ2&qid=1');
+    const pressEvent = { target: pressed.target, button: 0 };
+    amz.fireWin('pointerdown', pressEvent);
+    amz.fireDoc('pointerdown', pressEvent);
+    const warmed = amz.specRules();
+    check('Part 4 warms the canonical URL, not the result position',
+        warmed.includes('https://www.amazon.com.au/dp/B08NTCD6VQ') && !warmed.includes('ref=sr_1'), warmed.slice(0, 120) || 'nothing warmed');
+
+    // A product page arrives under its canonical path, without looking like an SPA.
+    const pdp = siteBuild('www.amazon.com.au', { pathname: '/UGREEN-Extension/dp/B08NTCD6VQ/ref=sr_1_5_pp', search: '?dib=abc&keywords=usb&th=1' });
+    check('a product page is renamed to /dp/<ASIN> at document-start',
+        pdp.historyCalls[0] === 'https://www.amazon.com.au/dp/B08NTCD6VQ?th=1' && pdp.sandbox.location.pathname === '/dp/B08NTCD6VQ',
+        pdp.historyCalls.join(',') || 'no replaceState');
+    pdp.domReady();
+    pdp.load();
+    await wait(20);
+    pdp.navigateTo('/dp/B08NTCD6VQ', { push: false, click: true, clickHref: '/dp/B08NTCD6VQ' });
+    await wait(20);
+    check('renaming the product page does not mark Amazon as an SPA', !pdp.store.has('tm-qs-spa::https://www.amazon.com.au'));
+    const canonicalPdp = siteBuild('www.amazon.com.au', { pathname: '/dp/B08NTCD6VQ', search: '?th=1' });
+    check('an already canonical product page is left alone', canonicalPdp.historyCalls.length === 0);
+
+    // YouTube: a Short goes to the normal player.
+    const shortLoad = siteBuild('www.youtube.com', { pathname: '/shorts/abcDEF12345' });
+    check('a Short loaded directly is replaced with the watch page, before CrystalClear goes in',
+        shortLoad.replaced[0] === 'https://www.youtube.com/watch?v=abcDEF12345' && shortLoad.cap.pageScripts().length === 0,
+        shortLoad.replaced.join(',') || 'not replaced');
+    const mobileShort = siteBuild('m.youtube.com', { pathname: '/shorts/abcDEF12345' });
+    check('m.youtube.com too', mobileShort.replaced[0] === 'https://m.youtube.com/watch?v=abcDEF12345');
+
+    const yt = siteBuild('www.youtube.com', { pathname: '/' });
+    check('YouTube gets CrystalClear in its page world, once', yt.cap.pageScripts().length === 1
+        && yt.cap.pageScripts()[0].startsWith('(function crystalClearPageWorld()'), 'scripts=' + yt.cap.pageScripts().length);
+    check('YouTube gets the Shorts CSS', yt.cap.styles().join('').includes('ytd-rich-shelf-renderer[is-shorts]'));
+    check('nothing is redirected off a Short', yt.replaced.length === 0);
+
+    const ytClick = (href, mods = {}) => {
+        const { target } = linkOn(yt, href);
+        const ev = Object.assign({ target, button: 0, defaultPrevented: false, prevented: false, stopped: false,
+            preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; } }, mods);
+        const before = yt.assigned.length;
+        yt.fireWin('click', ev);
+        return { ev, assigned: yt.assigned.slice(before) };
+    };
+    const shortClick = ytClick('/shorts/zzzZZZ98765');
+    check('clicking a Short opens the watch page instead, ahead of the router',
+        shortClick.assigned[0] === 'https://www.youtube.com/watch?v=zzzZZZ98765' && shortClick.ev.prevented && shortClick.ev.stopped);
+    const passThrough = [ytClick('/shorts/zzzZZZ98765', { metaKey: true }), ytClick('/shorts/zzzZZZ98765', { button: 1 }),
+        ytClick('/watch?v=abc'), ytClick('/@chan/shorts'), ytClick('/shorts/'),
+        ytClick('/shorts/zzzZZZ98765', { defaultPrevented: true })];
+    check('modified, middle, already-handled and non-Short clicks pass through',
+        passThrough.every(r => r.assigned.length === 0 && !r.ev.prevented));
+    await wait(10);
+    yt.navigateTo('/shorts/qqqQQQ55555');
+    await wait(20);
+    check('an in-page route to a Short is replaced too', yt.replaced.includes('https://www.youtube.com/watch?v=qqqQQQ55555'), yt.replaced.join(','));
+
+    const chat = siteBuild('www.youtube.com', { pathname: '/live_chat', search: '?v=abc' });
+    check('live chat gets nothing', chat.cap.pageScripts().length === 0 && chat.cap.styles().length === 0);
+
+    // The per-site switch.
+    const offKey = 'tm-qs-site-off::https://www.youtube.com';
+    const off = siteBuild('www.youtube.com', { pathname: '/shorts/abcDEF12345', gm: { [offKey]: '1' } });
+    check('switched off: no redirect, no CSS, no CrystalClear',
+        off.replaced.length === 0 && off.cap.styles().length === 0 && off.cap.pageScripts().length === 0);
+    const toggleLabel = 'Quicksilver: Site tweaks on/off (this site)';
+    check('the switch is in the menu on a matched site, and only there',
+        off.menu.has(toggleLabel) && !build().menu.has(toggleLabel));
+    off.menu.get(toggleLabel)();
+    check('the switch turns tweaks back on', off.store.get(offKey) === '0' && /enabled/.test(off.alerts[off.alerts.length - 1]));
+    const keep = siteBuild('www.youtube.com', { pathname: '/' });
+    keep.menu.get(toggleLabel)();
+    keep.menu.get('Quicksilver: Forget this site')();
+    check('"Forget this site" keeps the switch', keep.store.get(offKey) === '1');
+
+    // Status.
+    const statusOf = env => { env.menu.get('Quicksilver: Status')(); return env.alerts[env.alerts.length - 1] || ''; };
+    check('Status names the site tweaks in use', /Site tweaks \(amazon\)\n\s+product links rewritten/.test(statusOf(siteBuild('www.amazon.com.au', { pathname: '/s' }))));
+    check('Status says when a site has none', /Site tweaks\n\s+none for this site/.test(statusOf(build())));
+    check('Status says when they are off', /Site tweaks \(youtube\)\n\s+off for this origin/.test(statusOf(siteBuild('www.youtube.com', { pathname: '/', gm: { [offKey]: '1' } }))));
+    const heldBack = build({ gm: { 'tm-qs-stats::https://site.test': JSON.stringify({ nav: { miss: 12 } }), 'tm-qs-stats-all': JSON.stringify({ nav: { miss: 40 } }) } });
+    const heldBackStatus = statusOf(heldBack);
+    check('zero hits points at Chrome\'s preloading holdback and the way out',
+        heldBackStatus.includes('Holdback') && heldBackStatus.includes('--disable-features=PreloadingConfig'));
+
+    // Injected before <html> exists: the style waits on the document node.
+    const bare = build({ host: 'www.ithome.com', bareDocument: true });
+    const bareStylesBefore = bare.head.children.filter(c => c.tagName === 'STYLE').length;
+    bare.growHead();
+    bare.addNodes([]);
+    const bareStylesAfter = bare.head.children.filter(c => c.tagName === 'STYLE').length;
+    check('with no <html> yet, the site style waits for it, then goes in once', bareStylesBefore === 0 && bareStylesAfter === 1,
+        bareStylesBefore + ' then ' + bareStylesAfter);
+
+    }
     const bad = results.filter(r => !r[1]).length;
     console.log(bad ? `\n${bad} CHECK(S) FAILED` : `\nALL ${results.length} CHECKS PASSED`);
     process.exit(bad ? 1 : 0);

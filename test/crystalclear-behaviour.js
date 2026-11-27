@@ -14,16 +14,66 @@
 // out; and that the frame and stall guards step down one level, measure only
 // what they should, and remember what they should.
 //
-// $CC_SCRIPT runs another build, e.g. 1.1, to see what it fails.
+// Since Quicksilver 5.0.0 CrystalClear ships inside Quicksilver.js, which
+// injects it into YouTube's page world. The suite runs Quicksilver.js on a
+// YouTube URL, takes the script it injects, and runs every check against that.
+// $CC_SCRIPT runs another build: a standalone CrystalClear (CyrstalClear.js
+// up to 2.0, e.g. 1.1) as-is, or another Quicksilver.
 //
 // No browser required.
 const vm = require('vm');
 const fs = require('fs');
 const path = require('path');
 
-const SCRIPT_PATH = process.env.CC_SCRIPT || path.join(__dirname, '..', 'CyrstalClear.js');
-const SOURCE = fs.readFileSync(SCRIPT_PATH, 'utf8');
+const SCRIPT_PATH = process.env.CC_SCRIPT || path.join(__dirname, '..', 'Quicksilver.js');
+const RAW_SOURCE = fs.readFileSync(SCRIPT_PATH, 'utf8');
 const OTHER_BUILD = Boolean(process.env.CC_SCRIPT);
+const IS_QUICKSILVER = /@name\s+Quicksilver\b/.test(RAW_SOURCE);
+
+// Runs Quicksilver at document-start on a watch page with just enough of a
+// page for Part 10, and returns the source of every script it injects. The
+// core goes on to want more of a page than this; whatever it throws past
+// Part 10 is not this suite's business.
+function injectedPageScripts(source, href = 'https://www.youtube.com/watch?v=abc123', gm = {}) {
+    const injected = [];
+    const url = new URL(href);
+    const sandbox = {
+        console: { log() {}, debug() {}, info() {}, warn() {}, error() {} },
+        URL, URLSearchParams,
+        setTimeout: () => 0, clearTimeout() {},
+        location: {
+            href, origin: url.origin, pathname: url.pathname, search: url.search, hash: '',
+            protocol: url.protocol, hostname: url.hostname, replace() {}, assign() {}
+        },
+        navigator: {
+            userAgent: 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36',
+            userAgentData: { brands: [{ brand: 'Google Chrome', version: '158' }] }
+        },
+        document: {
+            readyState: 'loading', head: null, documentElement: { appendChild() {} },
+            addEventListener() {}, createElement: () => ({}), querySelectorAll: () => [], querySelector: () => null
+        },
+        history: { state: null, replaceState() {}, pushState() {} },
+        HTMLScriptElement: { supports: () => true },
+        MutationObserver: class { observe() {} disconnect() {} },
+        GM_getValue: (k, d) => (k in gm ? gm[k] : d),
+        GM_setValue() {}, GM_deleteValue() {}, GM_registerMenuCommand() {},
+        GM_addElement: (parent, tag, attrs) => {
+            if (tag === 'script') injected.push(attrs.textContent);
+            return { remove() {} };
+        }
+    };
+    sandbox.window = sandbox; sandbox.self = sandbox; sandbox.top = sandbox; sandbox.globalThis = sandbox;
+    sandbox.addEventListener = () => {};
+    vm.createContext(sandbox);
+    try {
+        vm.runInContext(source, sandbox, { filename: path.basename(SCRIPT_PATH) });
+    } catch (_) {}
+    return injected;
+}
+
+const SOURCE = IS_QUICKSILVER ? (injectedPageScripts(RAW_SOURCE)[0] || '') : RAW_SOURCE;
+if (!SOURCE) throw new Error(path.basename(SCRIPT_PATH) + ' injected nothing on a YouTube watch page');
 
 // The page's own inline bootstrap, as served on a watch page.
 const YTCFG_PAGE = 'var ytcfg={d:function(){return window.yt&&yt.config_||ytcfg.data_||(ytcfg.data_={})},' +
@@ -412,11 +462,19 @@ async function playing4k(options = {}, { pastGrace = true } = {}) {
     check('the flags land before DOMContentLoaded and off the watch page, for previews and Shorts',
         flags.length === 1 && hasFlag(flags[0]));
 
-    check('the header runs it at document-start, in the page',
-        /@run-at\s+document-start/.test(SOURCE) && /@grant\s+none/.test(SOURCE) && /@sandbox\s+raw/.test(SOURCE));
+    // Standalone, the header put it in the page; inside Quicksilver the page
+    // world comes from GM_addElement (checked at the end), at document-start.
+    if (IS_QUICKSILVER) {
+        check('the header runs it at document-start, with GM_addElement to reach the page',
+            /@run-at\s+document-start/.test(RAW_SOURCE) && /@grant\s+GM_addElement/.test(RAW_SOURCE));
+    } else {
+        check('the header runs it at document-start, in the page',
+            /@run-at\s+document-start/.test(SOURCE) && /@grant\s+none/.test(SOURCE) && /@sandbox\s+raw/.test(SOURCE));
+    }
+    const updateName = IS_QUICKSILVER ? 'Quicksilver' : 'CyrstalClear';
     check('the header can update itself',
-        /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/nickleechn\/tampermonkey\/main\/CyrstalClear\.js/.test(SOURCE)
-        && /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/nickleechn\/tampermonkey\/main\/CyrstalClear\.js/.test(SOURCE));
+        new RegExp('@updateURL\\s+https://raw\\.githubusercontent\\.com/nickleechn/tampermonkey/main/' + updateName + '\\.js').test(RAW_SOURCE)
+        && new RegExp('@downloadURL\\s+https://raw\\.githubusercontent\\.com/nickleechn/tampermonkey/main/' + updateName + '\\.js').test(RAW_SOURCE));
 
     console.log('\nThe ceiling');
 
@@ -1027,6 +1085,24 @@ async function playing4k(options = {}, { pastGrace = true } = {}) {
     await env.clock.advance(16000);
     for (let i = 0; i < 3; i++) await stall(env, 6000);
     check('STALL_GUARD off stays pinned', env.ranges().length === 1, `pins=${env.ranges().length}`);
+
+    // ---- Quicksilver 5.0.0: how CrystalClear gets to the page -----------------
+    if (IS_QUICKSILVER) {
+        const onWatch = injectedPageScripts(RAW_SOURCE);
+        check('Quicksilver injects one page-world script on a watch page', onWatch.length === 1, `scripts=${onWatch.length}`);
+        check('that script is CrystalClear, self-invoking',
+            /^\(function crystalClearPageWorld\(\)/.test(onWatch[0] || '') && (onWatch[0] || '').includes(FORCE_FLAG));
+        const offSite = ['https://www.amazon.com.au/dp/B0DPKLYCLK', 'https://www.youtube.com.evil.test/watch?v=abc123',
+            'https://notyoutube.com/watch?v=abc123'].map(h => injectedPageScripts(RAW_SOURCE, h).length);
+        check('nothing is injected off YouTube', offSite.every(n => n === 0), offSite.join(','));
+        const switchedOff = injectedPageScripts(RAW_SOURCE, undefined, { 'tm-qs-site-off::https://www.youtube.com': '1' });
+        check('nothing is injected with site tweaks off for YouTube', switchedOff.length === 0, `scripts=${switchedOff.length}`);
+        const chat = injectedPageScripts(RAW_SOURCE, 'https://www.youtube.com/live_chat?v=abc123');
+        check('nothing is injected into live chat', chat.length === 0, `scripts=${chat.length}`);
+        const home = injectedPageScripts(RAW_SOURCE, 'https://www.youtube.com/');
+        check('it is injected on every YouTube page, so it is in place before an in-page hop to a watch page',
+            home.length === 1, `scripts=${home.length}`);
+    }
 
     const failed = results.filter(([, ok]) => !ok);
     console.log('');

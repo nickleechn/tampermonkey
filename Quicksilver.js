@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Quicksilver
 // @namespace    http://tampermonkey.net/
-// @version      4.3.0
-// @description  Chrome-only: connection-tiered Speculation Rules prefetch/prerender, learned LCP preload (client-side routes too, via Soft Navigations) + origin preconnect, navigation-transition prediction, lazy hints for media that starts empty, and opt-in content-visibility. Avoids sensitive links and degrades gracefully on slow connections.
+// @version      5.0.0
+// @description  Chrome-only: connection-tiered Speculation Rules prefetch/prerender, learned LCP preload (client-side routes too) + origin preconnect, navigation-transition prediction, lazy hints for media that starts empty, opt-in content-visibility — plus site tweaks: YouTube (CrystalClear: AV1, quality pin, frame/stall guards; Shorts hidden), Amazon (canonical product links, sponsored hidden), rednote (login wall), IT之家.
 // @author       You
 // @match        *://*/*
 // @updateURL    https://raw.githubusercontent.com/nickleechn/tampermonkey/main/Quicksilver.js
@@ -17,6 +17,47 @@
 // @noframes
 // ==/UserScript==
 
+// 5.0.0 — one script for everything. CrystalClear is folded in, and a site
+// layer (Part 10) handles YouTube, Amazon, rednote and IT之家. Parts 2–9 are
+// unchanged; Part 10 runs ahead of them.
+//
+// - CrystalClear 2.0 (YouTube: AV1 forced, quality pinned up to 4K, frame and
+//   stall guards) moves in unchanged, with the same storage keys, so learned
+//   caps carry over. It still has to run in YouTube's own world, and
+//   Tampermonkey runs any script with GM_* grants in an isolated world,
+//   whatever @sandbox says. Measured on YouTube in Tampermonkey 5 on Chrome
+//   158: under @sandbox raw, window was not unsafeWindow and window.ytcfg was
+//   undefined at DOMContentLoaded. A <script> added through GM_addElement
+//   does run in the page's world, past YouTube's CSP and Trusted Types, so
+//   that is how it gets there. CrystalClear.js 2.1 is a stub that does nothing.
+// - YouTube Shorts are hidden (home shelf, grid items, search shelves, guide
+//   entries) and a Short opens in the normal player. That happens on a
+//   direct load, on a click, and on any in-page route that lands on one.
+// - Amazon product links become /dp/<ASIN> before anything reads them. The
+//   path carried the result's position (/ref=sr_1_5), so the same product had
+//   a new URL in every search. Part 9 never saw a transition twice there, and
+//   the three predictions it held for a search page were stale positions,
+//   prefetched without the query string the real links had. Those are misses
+//   by construction. Sponsored /sspa/click links lose their redirect hop. In a
+//   clean Chrome 158, a prefetched /dp/<ASIN> page was served in 2 ms, with
+//   Amazon's own cookie writes in between and its service worker in control.
+//   Variation and seller parameters (th, psc, smid, m) are kept. Sponsored
+//   results, video ads and the Rufus panel are hidden.
+// - rednote (xiaohongshu.com redirects there outside China): the login modal
+//   and its scroll lock are removed. IT之家: app-download buttons are hidden.
+// - Measured, then left out. huawei, vmall and oppo product pages already
+//   ship videos with preload="none" and no autoplay, so the planned autoplay
+//   guard had nothing to stop. sspai and vmall show nothing worth hiding
+//   behind a network-level ad block.
+// - The site layer for an origin turns off from the menu, and "Forget this
+//   site" keeps that choice. Status lists what it is doing.
+// - Status's "nothing served" hint now names Chrome's preloading holdback.
+//   That is a field trial (PreloadingConfig) that holds back every
+//   speculation for some profiles while Preload pages still reads on.
+//   DevTools > Application > Speculative loads shows "Holdback" for each
+//   attempt. Relaunching Chrome with --disable-features=PreloadingConfig opts
+//   out. One profile here measured 0% served for exactly this reason.
+//
 // 4.3.0 — tuned against current Chrome (stable 156; tested in 153 and 156).
 // Chrome moved to a two-week release cycle at 153, so this version gates on
 // feature detection rather than version numbers wherever it can.
@@ -549,6 +590,315 @@
             || SENSITIVE_SUBSTRING_REGEX.test(rawHref || pathname);
     }
 
+    // Storage primitives. Declared here rather than with Part 6 because
+    // Part 10 reads its per-origin switch at document-start, before Part 6's
+    // declarations have run.
+    const hasGmStorage = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+
+    function storeKey(key) {
+        return hasGmStorage ? key + '::' + location.origin : key;
+    }
+
+    function rawRead(key) {
+        try {
+            return hasGmStorage ? GM_getValue(key, null) : localStorage.getItem(key);
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function rawWrite(key, raw) {
+        try {
+            if (hasGmStorage) GM_setValue(key, raw);
+            else localStorage.setItem(key, raw);
+        } catch (_) {}
+    }
+
+    function rawDelete(key) {
+        try {
+            if (hasGmStorage) {
+                if (typeof GM_deleteValue === 'function') GM_deleteValue(key);
+                else GM_setValue(key, '');
+            } else {
+                localStorage.removeItem(key);
+            }
+        } catch (_) {}
+    }
+
+    // =========================================================================
+    // Part 10: site layer (YouTube, Amazon, rednote, IT之家)
+    // =========================================================================
+    //
+    // Runs before Parts 2–9 on purpose. Amazon's product URL has to be
+    // canonical before Part 9 files this arrival and before the first hover
+    // is warmed, and CrystalClear has to reach YouTube's player config before
+    // the player boots. Every entry is keyed to an exact host; anywhere else
+    // this part costs one regex test.
+    //
+    // Measured, then left out: huawei, vmall, oppo and sspai. Their product
+    // pages already ship videos with preload="none" and no autoplay, and set
+    // src only when a section scrolls into view, so a guard that strips
+    // autoplay would have nothing to do. sspai and vmall show nothing worth
+    // hiding behind Surge's REJECT list, and vmall's class names are hashed.
+
+    const SITE_OFF_KEY = 'tm-qs-site-off';
+
+    function siteTweaksOff() {
+        return rawRead(storeKey(SITE_OFF_KEY)) === '1';
+    }
+
+    function hideCss(selectors) {
+        return selectors.join(',\n') + ' { display: none !important; }';
+    }
+
+    // Each attach below wants <head> or <html>. Injected before the parser has
+    // made <html> (CDP does this; so can a userscript manager at
+    // document-start), it waits on the document node: 4.3.0 found that
+    // watching documentElement there never starts at all.
+    function whenRootExists(attach) {
+        if (attach()) return;
+        try {
+            const observer = new MutationObserver(() => {
+                if (attach()) observer.disconnect();
+            });
+            observer.observe(document, { childList: true, subtree: true });
+        } catch (_) {}
+    }
+
+    // GM_addElement first: Tampermonkey documents it for pages whose CSP or
+    // Trusted Types refuse a plain element, and YouTube enforces both.
+    function addPageElement(tag, text) {
+        const parent = document.head || document.documentElement;
+        if (!parent) return false;
+        if (typeof GM_addElement === 'function') {
+            try {
+                const added = GM_addElement(parent, tag, { textContent: text });
+                if (added) {
+                    // A script has run by the time it is attached.
+                    if (tag === 'script' && typeof added.remove === 'function') added.remove();
+                    return true;
+                }
+            } catch (_) {}
+        }
+        try {
+            const el = document.createElement(tag);
+            el.textContent = text;
+            parent.appendChild(el);
+            if (tag === 'script') el.remove();
+        } catch (_) {}
+        return true;
+    }
+
+    function addSiteStyle(css) {
+        whenRootExists(() => addPageElement('style', css));
+    }
+
+    // Tampermonkey runs a script that has GM_* grants in an isolated world,
+    // whatever @sandbox says (measured on YouTube in Tampermonkey 5 on Chrome
+    // 158), so ytcfg and the player's own methods are out of reach from here.
+    // A script element added through GM_addElement runs in the page's world,
+    // past YouTube's CSP and Trusted Types. The function must be
+    // self-contained: only its source text crosses over.
+    function runInPageWorld(fn) {
+        const source = '(' + fn.toString() + ')();';
+        whenRootExists(() => addPageElement('script', source));
+    }
+
+    // ---- YouTube --------------------------------------------------------------
+
+    const SHORTS_PATH = /^\/shorts\/([A-Za-z0-9_-]{6,})/;
+
+    function shortsWatchUrl(href) {
+        const url = toUrl(href);
+        if (!url || !/(?:^|\.)youtube\.com$/.test(url.hostname)) return null;
+        const match = SHORTS_PATH.exec(url.pathname);
+        if (!match) return null;
+        return url.origin + '/watch?v=' + match[1];
+    }
+
+    // Selectors read off youtube.com on 2026-11-27 (home feed, search, guide).
+    const YOUTUBE_CSS = hideCss([
+        'ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts])',
+        'ytd-rich-shelf-renderer[is-shorts]',
+        'ytd-rich-item-renderer:has(ytm-shorts-lockup-view-model-v2)',
+        'grid-shelf-view-model:has(ytm-shorts-lockup-view-model-v2)',
+        'ytd-reel-shelf-renderer',
+        'ytd-video-renderer:has(a[href^="/shorts/"])',
+        'ytd-guide-entry-renderer:has(a[title="Shorts"])',
+        'ytd-mini-guide-entry-renderer[aria-label="Shorts"]'
+    ]);
+
+    function youtubeAtStart() {
+        if (/^\/live_chat/.test(location.pathname || '')) return;
+
+        // A Short opened directly, or in a new tab, goes straight to the
+        // normal player before anything else loads.
+        const direct = shortsWatchUrl(location.href);
+        if (direct) {
+            location.replace(direct);
+            return;
+        }
+
+        runInPageWorld(crystalClearPageWorld);
+        addSiteStyle(YOUTUBE_CSS);
+
+        // Capture on window runs before YouTube's router sees the click.
+        // Modified clicks open a new tab, which the check above handles.
+        window.addEventListener('click', event => {
+            if (event.defaultPrevented || event.button !== 0
+                || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            const link = getClosestLinkTarget(event.target);
+            const target = link && shortsWatchUrl(link.href);
+            if (!target) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            location.assign(target);
+        }, { capture: true });
+
+        // Anything else that lands on a Short in-page (a swipe, a button that
+        // isn't a link). The route watcher's state is declared further down,
+        // so this joins it once the script has finished running.
+        setTimeout(() => {
+            onRouteChange(() => {
+                const target = shortsWatchUrl(location.href);
+                if (target) location.replace(target);
+            });
+        }, 0);
+    }
+
+    // ---- Amazon ---------------------------------------------------------------
+
+    const AMAZON_ASIN = /\/(?:dp|gp\/product|gp\/aw\/d)\/([A-Z0-9]{10})(?=[/?#]|$)/;
+    // Query parameters that change what the page shows: the variation (th,
+    // psc) and the seller's offer (smid, m). Everything else is tracking.
+    const AMAZON_KEPT_PARAMS = ['th', 'psc', 'smid', 'm'];
+
+    // A product link's path carries its position in the results
+    // (/ref=sr_1_5), so the same product had a different URL in every
+    // search: Part 9 never saw a transition twice, and its predictions were
+    // stale positions prefetched without the query the real link had.
+    // Sponsored links add a redirect hop through /sspa/click.
+    function amazonCanonical(href) {
+        const url = toUrl(href);
+        if (!url || url.origin !== location.origin) return null;
+
+        let product = url;
+        if (url.pathname === '/sspa/click') {
+            product = toUrl(url.searchParams.get('url') || '', url.origin);
+            if (!product || product.origin !== url.origin) return null;
+        }
+
+        const match = AMAZON_ASIN.exec(product.pathname);
+        if (!match) return null;
+
+        const kept = new URLSearchParams();
+        for (const name of AMAZON_KEPT_PARAMS) {
+            const value = product.searchParams.get(name);
+            if (value !== null) kept.set(name, value);
+        }
+        const query = kept.toString();
+        // The hash stays: a link to #customerReviews still scrolls there.
+        const canonical = url.origin + '/dp/' + match[1] + (query ? '?' + query : '') + url.hash;
+        return canonical === url.href ? null : canonical;
+    }
+
+    // Selectors read off amazon.com.au on 2026-11-27 (search and product pages).
+    const AMAZON_CSS = hideCss([
+        '.s-result-item.AdHolder',
+        '.s-result-item:has([cel_widget_id^="MAIN-VIDEO_SINGLE_PRODUCT"])',
+        '[cel_widget_id*="ad-placements"]',
+        '[cel_widget_id*="sb-unified-search"]',
+        '[cel_widget_id^="sb-themed-collection"]',
+        '[cel_widget_id^="multi-brand-creative"]',
+        '[cel_widget_id$="_hsa-id"]',
+        '[cel_widget_id^="desktop-dp-sims_SponsoredProducts"]',
+        '#nav-rufus-disco',
+        '#nav-flyout-rufus'
+    ]);
+
+    function amazonAtStart() {
+        // The arrival is filed under the canonical path too, so transitions
+        // from a product page add up across visits.
+        const here = amazonCanonical(location.href);
+        if (here) {
+            try {
+                history.replaceState(history.state, '', here);
+            } catch (_) {}
+        }
+
+        addSiteStyle(AMAZON_CSS);
+
+        // The link under the pointer is rewritten before Chrome's hover
+        // heuristic, Part 3's preconnect and Part 4's pointerdown warming
+        // read it: window capture runs ahead of all of them.
+        const canonicalise = event => {
+            const link = getClosestLinkTarget(event.target);
+            if (!link) return;
+            const canonical = amazonCanonical(link.href);
+            if (canonical) link.setAttribute('href', canonical);
+        };
+        for (const type of ['pointerover', 'focusin', 'pointerdown', 'touchstart']) {
+            window.addEventListener(type, canonicalise, { capture: true, passive: true });
+        }
+    }
+
+    // ---- rednote / 小红书 -------------------------------------------------------
+
+    // xiaohongshu.com redirects to rednote.com outside China. Logged out, a
+    // login modal covers the feed and locks scrolling on <html> and <body>.
+    // Notes past the first page still need a login; the API refuses them.
+    const REDNOTE_CSS = hideCss([
+        '.xhs-login-backdrop',
+        '.reds-modal:has(.xhs-login-card)'
+    ]) + '\nhtml:has(.xhs-login-card), body:has(.xhs-login-card) { overflow: auto !important; }';
+
+    // ---- IT之家 ----------------------------------------------------------------
+
+    const ITHOME_CSS = hideCss([
+        'a.down_app',
+        '#side_func .sfa.app'
+    ]);
+
+    const SITES = [
+        {
+            id: 'youtube',
+            hosts: /^(?:www\.|m\.)?youtube\.com$|^(?:www\.)?youtube-nocookie\.com$/,
+            summary: 'AV1 forced and quality pinned up to 4K with frame and stall guards (CrystalClear); Shorts hidden and opened in the normal player',
+            atStart: youtubeAtStart
+        },
+        {
+            id: 'amazon',
+            hosts: /^(?:www\.)?amazon\.(?:com\.au|com|co\.uk|co\.jp|de|ca)$/,
+            summary: 'product links rewritten to /dp/<ASIN> so speculation and prediction can match them; sponsored results, video ads and Rufus hidden',
+            atStart: amazonAtStart
+        },
+        {
+            id: 'rednote',
+            hosts: /^(?:www\.)?(?:xiaohongshu|rednote)\.com$/,
+            summary: 'login wall and scroll lock removed',
+            atStart: () => addSiteStyle(REDNOTE_CSS)
+        },
+        {
+            id: 'ithome',
+            hosts: /^(?:www\.)?ithome\.com$/,
+            summary: 'app-download buttons hidden',
+            atStart: () => addSiteStyle(ITHOME_CSS)
+        }
+    ];
+
+    const activeSite = (() => {
+        const url = toUrl(location.href);
+        const host = url ? url.hostname : '';
+        return SITES.find(site => site.hosts.test(host)) || null;
+    })();
+    const siteTweaksOn = Boolean(activeSite) && !siteTweaksOff();
+
+    if (siteTweaksOn) {
+        try {
+            activeSite.atStart();
+        } catch (_) {}
+    }
+
     // =========================================================================
     // Part 2: Speculation Rules prefetch/prerender (Chrome, aggressive)
     // =========================================================================
@@ -1070,38 +1420,6 @@
     const LEARN_INDEX_KEY = 'tm-qs-origin-index';
     const LEARN_MAX_ORIGINS = 150;
     const ORIGIN_KEYS = [LEARN_LCP_KEY, LEARN_ORIGINS_KEY, LEARN_VITALS_KEY, LEARN_TRANSITIONS_KEY, LEARN_SPA_KEY, STATS_KEY, PENDING_NAV_KEY];
-    const hasGmStorage = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
-
-    function storeKey(key) {
-        return hasGmStorage ? key + '::' + location.origin : key;
-    }
-
-    function rawRead(key) {
-        try {
-            return hasGmStorage ? GM_getValue(key, null) : localStorage.getItem(key);
-        } catch (_) {
-            return null;
-        }
-    }
-
-    function rawWrite(key, raw) {
-        try {
-            if (hasGmStorage) GM_setValue(key, raw);
-            else localStorage.setItem(key, raw);
-        } catch (_) {}
-    }
-
-    function rawDelete(key) {
-        try {
-            if (hasGmStorage) {
-                if (typeof GM_deleteValue === 'function') GM_deleteValue(key);
-                else GM_setValue(key, '');
-            } else {
-                localStorage.removeItem(key);
-            }
-        } catch (_) {}
-    }
-
     function readStore(key) {
         try {
             const raw = rawRead(storeKey(key));
@@ -2425,6 +2743,10 @@
         feature(contentVisibilityEnabled() ? '●' : '○', 'Aggressive rendering',
             contentVisibilityEnabled() ? 'skipping layout for offscreen sections' : 'off for this origin');
 
+        if (!activeSite) feature('○', 'Site tweaks', 'none for this site');
+        else if (siteTweaksOn) feature('●', 'Site tweaks (' + activeSite.id + ')', activeSite.summary);
+        else feature('○', 'Site tweaks (' + activeSite.id + ')', 'off for this origin');
+
         const samples = (vitals && Array.isArray(vitals.lcp) ? vitals.lcp : []).filter(Number.isFinite);
         let lcpText = 'no samples yet';
         if (samples.length) {
@@ -2466,6 +2788,10 @@
             lines.push('  Nothing has been served from a speculation in ' + sample.total + ' navigations.');
             lines.push('  Check Chrome Settings → Performance → "Preload pages", Energy Saver');
             lines.push('  and the system\'s data saver, each of which switches preloading off.');
+            lines.push('  If those are fine, DevTools → Application → Speculative loads may say');
+            lines.push('  "Holdback": Chrome has put this profile in an experiment that holds');
+            lines.push('  preloading back. Relaunching Chrome with');
+            lines.push('  --disable-features=PreloadingConfig opts out.');
         }
 
         return lines.join('\n');
@@ -2516,6 +2842,15 @@
                 + location.origin + '.');
         });
 
+        if (activeSite) {
+            GM_registerMenuCommand('Quicksilver: Site tweaks on/off (this site)', () => {
+                const next = siteTweaksOff() ? '0' : '1';
+                rawWrite(storeKey(SITE_OFF_KEY), next);
+                alert('Site tweaks (' + activeSite.id + ') ' + (next === '1' ? 'disabled' : 'enabled')
+                    + ' for ' + location.origin + '. Reload to apply.\n\n' + activeSite.summary + '.');
+            });
+        }
+
         GM_registerMenuCommand('Quicksilver: Toggle aggressive rendering', () => {
             const next = contentVisibilityEnabled() ? '0' : '1';
             rawWrite(storeKey(CV_FLAG_KEY), next);
@@ -2524,5 +2859,984 @@
                 + 'sections. Disable if dropdowns or tooltips appear clipped at a section '
                 + 'edge, or if sticky headers or in-page anchors misbehave.');
         });
+    }
+
+    // =========================================================================
+    // Part 11: CrystalClear 2.0 (YouTube, page world)
+    // =========================================================================
+    //
+    // Never called here. Part 10 injects this function's source into
+    // YouTube's own world, because that is where ytcfg and the player's
+    // methods live. It must stay self-contained: nothing from the closure
+    // above crosses over, only the text. The body is CrystalClear 2.0 as
+    // shipped (CyrstalClear.js), re-indented.
+
+    /*
+     * WORLD: page, at document-start.
+     *
+     * The AV1 flag goes into YouTube's own ytcfg before the player reads it, and
+     * the quality calls live on the player element as properties YouTube's code
+     * attached. Neither is visible from an isolated content world, and neither is
+     * in time at document-idle.
+     *
+     * Everything about YouTube's player below was read out of base.js 11a45ffb.
+     */
+    function crystalClearPageWorld() {
+        'use strict';
+
+        /* ==================================================================
+         * Configuration
+         * ================================================================== */
+
+        // Logs each pick, and the codec and bandwidth in use every few seconds.
+        const DEBUG = false;
+        const DEBUG_INTERVAL_MS = 5000;
+
+        // Use only the AV1 formats on every video that has some. Other videos play as
+        // normal. On a machine with no AV1 hardware decoder this means decoding in
+        // software above 1080p, which is what the frame guard below is for.
+        const FORCE_AV1 = true;
+
+        // Highest quality this script will ever ask for. This moves bandwidth more
+        // than the codec does: within AV1, 4K to 1440p about halves the bitrate and
+        // 4K to 1080p cuts it 5-8x. 'highres' means whatever the video offers, 8K
+        // included.
+        const MAX_QUALITY = 'hd2160';
+
+        // After a level above 1080p is selected, this samples getVideoPlaybackQuality()
+        // while the video is visibly playing at that level. If more than
+        // FRAME_GUARD_DROP_RATIO of FRAME_GUARD_MIN_FRAMES frames are dropped, it steps
+        // down one level. A limit that fails on two page loads is remembered for 30
+        // days, keyed to this machine and Chrome version.
+        const FRAME_GUARD = true;
+        const FRAME_GUARD_DROP_RATIO = 0.1;
+        const FRAME_GUARD_MIN_FRAMES = 300;
+
+        // A pin turns off YouTube's adaptive quality, so a link that cannot sustain the
+        // pick rebuffers instead of dropping down. Two stalls of at least STALL_MIN_MS
+        // within STALL_WINDOW_MS, or one of STALL_LONG_MS, step down one level. The
+        // limit lasts STALL_CAP_TTL_MS, since a rate limit comes and goes, and later
+        // videos then try higher again. It never steps below STALL_FLOOR_HEIGHT.
+        const STALL_GUARD = true;
+        const STALL_MIN_MS = 1000;
+        const STALL_LONG_MS = 5000;
+        const STALL_WINDOW_MS = 60 * 1000;
+        const STALL_STRIKES = 2;
+        const STALL_CAP_TTL_MS = 30 * 60 * 1000;
+        const STALL_FLOOR_HEIGHT = 720;
+        // Pinning flushes the buffer, and that refill is the pin's doing, not the link's.
+        const STALL_GRACE_MS = 8000;
+
+        /* ==================================================================
+         * PART A: document-start, synchronous
+         * ================================================================== */
+
+        if (FORCE_AV1) {
+            // Without these the player uses AV1 only up to its own threshold, 1080p
+            // unless media capabilities raise it, and mixes in VP9 above that, which is
+            // where AV1 saves the most. The old localStorage['yt-player-av1-pref']
+            // switch is gone. Two flags, because there are two paths:
+            //  - html5_force_av1_for_testing uses only the AV1 formats, and only when the
+            //    video has some, so a video without them still gets normal selection.
+            //    A pre-roll can make the player skip that branch and walk a codec list
+            //    with VP9 first instead, and a 4K video then plays in VP9.
+            //  - html5_default_av1_threshold above 2160 puts AV1 first on that list.
+            //
+            // The player reads flags from yt.config_, which the page fills through
+            // ytcfg.set(), so these have to be in place before that call lands.
+            const AV1_FLAGS = {
+                html5_force_av1_for_testing: 'true',
+                html5_default_av1_threshold: '8192'
+            };
+            const PLAYER_CONFIGS_KEY = 'WEB_PLAYER_CONTEXT_CONFIGS';
+
+            const addAv1Flags = (configs) => {
+                if (!configs || typeof configs !== 'object') return;
+                Object.keys(configs).forEach(id => {
+                    const config = configs[id];
+                    if (!config || typeof config !== 'object') return;
+                    const flags = String(config.serializedExperimentFlags || '').split('&')
+                        .filter(pair => pair && !(pair.split('=')[0] in AV1_FLAGS));
+                    Object.keys(AV1_FLAGS).forEach(name => flags.push(name + '=' + AV1_FLAGS[name]));
+                    config.serializedExperimentFlags = flags.join('&');
+                });
+            };
+
+            const wrapYtcfgSet = (cfg) => {
+                if (!cfg || typeof cfg.set !== 'function') return;
+                const nativeSet = cfg.set;
+                cfg.set = function (first, second) {
+                    try {
+                        if (first === PLAYER_CONFIGS_KEY) addAv1Flags(second);
+                        else if (first && typeof first === 'object') addAv1Flags(first[PLAYER_CONFIGS_KEY]);
+                    } catch (_) {}
+                    return nativeSet.apply(this, arguments);
+                };
+            };
+
+            // document-start usually beats the page's inline `var ytcfg = {...}`, and
+            // an accessor catches that assignment. If the page got there first, patch
+            // what it already stored as well.
+            try {
+                if (window.ytcfg) {
+                    wrapYtcfgSet(window.ytcfg);
+                    if (typeof window.ytcfg.get === 'function') addAv1Flags(window.ytcfg.get(PLAYER_CONFIGS_KEY));
+                } else {
+                    let currentYtcfg;
+                    Object.defineProperty(window, 'ytcfg', {
+                        configurable: true,
+                        get: () => currentYtcfg,
+                        set: (value) => {
+                            if (value === currentYtcfg) return;
+                            currentYtcfg = value;
+                            try { wrapYtcfgSet(value); } catch (_) {}
+                        }
+                    });
+                }
+            } catch (_) {}
+        }
+
+        const QUALITY_ORDER = [
+            'highres',
+            'hd2880',
+            'hd2160',
+            'hd1440',
+            'hd1080',
+            'hd720',
+            'large',
+            'medium',
+            'small',
+            'tiny'
+        ];
+        const QUALITY_HEIGHTS = {
+            highres: 4320, hd2880: 2880, hd2160: 2160, hd1440: 1440, hd1080: 1080,
+            hd720: 720, large: 480, medium: 360, small: 240, tiny: 144
+        };
+        const DAY_MS = 24 * 60 * 60 * 1000;
+        const HW_SIGNATURE = (() => {
+            try {
+                const version = (String(navigator.userAgent).match(/chrome\/(\d+)/i) || [])[1] || '0';
+                return String(navigator.hardwareConcurrency || 0) + '.' + version;
+            } catch (_) {
+                return '0.0';
+            }
+        })();
+        const FRAME_CAP_KEY = 'crystalclear-frame-cap-v1:' + HW_SIGNATURE;
+        const FRAME_CAP_TTL_MS = 30 * DAY_MS;
+        const STALL_CAP_KEY = 'crystalclear-stall-cap-v1';
+        const PLAYER_QUALITY_KEY = 'yt-player-quality';
+        // YouTube's own lifetime for this record (31104000 s).
+        const PLAYER_QUALITY_TTL_MS = 360 * DAY_MS;
+
+        function heightOf(quality) {
+            return QUALITY_HEIGHTS[quality] || 0;
+        }
+
+        // The lowest height the frame guard has seen this machine fail to keep up
+        // with. Exclusive: that level and everything above it are refused. A saved
+        // record only counts once it has failed on two separate page loads; see
+        // recordFrameFailure for why one is not enough.
+        let frameCapHeight = Infinity;
+        try {
+            const saved = JSON.parse(localStorage.getItem(FRAME_CAP_KEY) || 'null');
+            if (saved && saved.height > 0 && saved.strikes >= 2 && saved.until > Date.now()) {
+                frameCapHeight = saved.height;
+            }
+        } catch (_) {}
+
+        // Read every time rather than once: it expires while a tab stays open, and a
+        // link that stalls in one tab is the same link in the others.
+        function getStallCapHeight() {
+            try {
+                const saved = JSON.parse(localStorage.getItem(STALL_CAP_KEY) || 'null');
+                if (saved && saved.height > 0 && saved.until > Date.now()) return saved.height;
+            } catch (_) {}
+            return Infinity;
+        }
+
+        function getCeilingHeight() {
+            return Math.min(heightOf(MAX_QUALITY) || Infinity, frameCapHeight - 1, getStallCapHeight() - 1);
+        }
+
+        // The ceiling as an exact rung of YouTube's ladder. The stored preference is
+        // looked up by exact height, so 2159 would silently mean "no ceiling at all".
+        function getCeilingQuality() {
+            const ceiling = getCeilingHeight();
+            return QUALITY_ORDER.find(quality => heightOf(quality) <= ceiling) || 'tiny';
+        }
+
+        // YouTube reads this record whenever it creates a player and turns it into the
+        // initial constraint "Auto, up to <height>", ignoring it once `creation` is
+        // more than 30 days old. Its own writes look like
+        //   {"data":"{\"quality\":2160,\"previousQuality\":1080}","expiration":…,"creation":…}
+        // `data` is a JSON *string*. The legacy "data":"hd2160" form is still read.
+        function persistPlayerQuality(height) {
+            try {
+                const now = Date.now();
+                let previous = 0;
+                const raw = localStorage.getItem(PLAYER_QUALITY_KEY);
+                if (raw) {
+                    const record = JSON.parse(raw);
+                    let data = record && record.data;
+                    try { data = JSON.parse(data); } catch (_) {}
+                    previous = (data && typeof data === 'object') ? Number(data.quality) || 0 : heightOf(data);
+                    // Refreshed daily even when unchanged so `creation` never ages out.
+                    if (previous === height && now - Number(record.creation) < DAY_MS) return;
+                }
+                localStorage.setItem(PLAYER_QUALITY_KEY, JSON.stringify({
+                    data: JSON.stringify({ quality: height, previousQuality: previous || height }),
+                    expiration: now + PLAYER_QUALITY_TTL_MS,
+                    creation: now
+                }));
+            } catch (_) {}
+        }
+
+        // Before the first player exists, so it boots under this ceiling instead of
+        // whatever was last stored. A one-off 720p pick in another tab would otherwise
+        // cap the opening seconds of every new video until the pin below lands.
+        persistPlayerQuality(heightOf(getCeilingQuality()));
+
+        /* ==================================================================
+         * PART B: quality selection
+         * ================================================================== */
+
+        const APPLY_DELAYS_MS = [250, 1000, 2500, 5000];
+        const MENU_WAIT_MS = 150;
+        const OBSERVER_DEBOUNCE_MS = 250;
+        const MAX_ATTEMPTS_PER_VIDEO = 4;
+        const PREMIUM_RE = /\b(?:premium|enhanced bitrate)\b/i;
+        const FRAME_GUARD_MIN_HEIGHT = 1440;
+        const FRAME_GUARD_SAMPLE_MS = 2000;
+        // ~3 minutes of sampling. Long enough to outlast a pause or a background tab,
+        // short enough that a video left open does not keep a timer alive forever.
+        const FRAME_GUARD_MAX_SAMPLES = 90;
+        const VIDEO_SELECTORS = [
+            '#movie_player video',
+            '.html5-video-player video',
+            'video'
+        ];
+
+        const applyTimers = new Set();
+
+        let currentVideoKey = '';
+        let completedVideoKey = '';
+        let activeScheduleKey = '';
+        let attempts = 0;
+        let observer = null;
+        let observerTimer = 0;
+        let watchedVideo = null;
+        let removeVideoListeners = null;
+        let menuSelectionRunning = false;
+        let frameGuard = null;
+        let stallGuard = null;
+
+        function log() {
+            if (!DEBUG) return;
+            console.debug('[CrystalClear]', ...arguments);
+        }
+
+        function wait(ms) {
+            return new Promise(resolve => window.setTimeout(resolve, ms));
+        }
+
+        function normalizeText(value) {
+            return String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        }
+
+        // Live streams are linked as /live/<id> and YouTube renders the ordinary
+        // watch page there without rewriting the URL.
+        function getWatchVideoId() {
+            try {
+                const url = new URL(location.href);
+                const id = url.searchParams.get('v');
+                if (id) return id;
+                const live = url.pathname.match(/^\/live\/([\w-]{11})(?:[/?#]|$)/);
+                return live ? live[1] : '';
+            } catch (_) {
+                return '';
+            }
+        }
+
+        function getVideoKey() {
+            const id = getWatchVideoId();
+            if (id) return id;
+            try {
+                return new URL(location.href).pathname;
+            } catch (_) {
+                return location.href;
+            }
+        }
+
+        // The home feed's hover previews and Shorts are left on Auto: pinning those
+        // only spends bandwidth.
+        function isWatchPage() {
+            return Boolean(getWatchVideoId());
+        }
+
+        function getPlayer() {
+            return document.getElementById('movie_player')
+                || document.querySelector('.html5-video-player');
+        }
+
+        function getVideoElement() {
+            // Deliberately one querySelector per selector: a grouped selector list
+            // returns the first match in *document order*, which on a watch page can
+            // be a hover-preview <video> in the sidebar rather than the real player.
+            for (const selector of VIDEO_SELECTORS) {
+                const video = document.querySelector(selector);
+                if (video) return video;
+            }
+            return null;
+        }
+
+        // The quality API is attached to the player element a beat after the element
+        // itself exists. Its absence is the one case the settings-menu fallback is
+        // for; its presence with nothing to report only means "not loaded yet".
+        function hasQualityApi(player) {
+            return Boolean(player)
+                && typeof player.getAvailableQualityLevels === 'function'
+                && (typeof player.setPlaybackQualityRange === 'function'
+                    || typeof player.setPlaybackQuality === 'function');
+        }
+
+        function getAvailableQualityLevels(player) {
+            if (!player || typeof player.getAvailableQualityLevels !== 'function') return [];
+
+            try {
+                const levels = player.getAvailableQualityLevels();
+                return Array.isArray(levels) ? levels.filter(Boolean) : [];
+            } catch (_) {
+                return [];
+            }
+        }
+
+        function getAvailableQualityData(player) {
+            if (!player || typeof player.getAvailableQualityData !== 'function') return [];
+
+            try {
+                const data = player.getAvailableQualityData();
+                return Array.isArray(data) ? data.filter(entry => entry && entry.isPlayable !== false) : [];
+            } catch (_) {
+                return [];
+            }
+        }
+
+        // The video the player has actually loaded. On an SPA navigation this lags
+        // the URL, and a pin made in that window lands on the outgoing video's data
+        // while the new one boots unpinned.
+        function getPlayerVideoId(player) {
+            try {
+                const data = typeof player.getVideoData === 'function' ? player.getVideoData() : null;
+                return (data && data.video_id) || '';
+            } catch (_) {
+                return '';
+            }
+        }
+
+        // During an ad getAvailableQualityData() lists the ad's formats while
+        // getVideoData() already names the video, so a pick made then pins a 4K video
+        // at whatever the ad tops out at. The ad ending fires the <video> events that
+        // bring selection back.
+        function isPresentingMainVideo(player) {
+            try {
+                return typeof player.getPresentingPlayerType !== 'function' || player.getPresentingPlayerType() === 1;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function isPremiumEntry(entry) {
+            return Boolean(entry.paygatedQualityDetails)
+                || PREMIUM_RE.test([entry.qualityLabel, entry.label, entry.name].filter(Boolean).join(' '));
+        }
+
+        function chooseTargetQuality(levels, qualityData) {
+            // Prefer the levels the player reports as playable; fall back to the raw
+            // level list when getAvailableQualityData is unavailable.
+            const playableLevels = qualityData.map(entry => entry.quality).filter(Boolean);
+            const candidates = playableLevels.length ? playableLevels : levels;
+
+            // Filter while picking so the result is the best *allowed* level rather
+            // than the best available one. 'auto' and unknown ids have no height and
+            // drop out here too.
+            const ceiling = getCeilingHeight();
+            let bestQuality = null;
+            for (const quality of candidates) {
+                const height = heightOf(quality);
+                if (height && height <= ceiling && height > heightOf(bestQuality)) bestQuality = quality;
+            }
+            if (!bestQuality) return null;
+
+            // "1080p Premium" and plain "1080p" share the quality id hd1080; only the
+            // formatId tells them apart, so it is carried along with the pick. Premium
+            // is a higher-bitrate encode and pinning its formatId could leave AV1, so
+            // FORCE_AV1 takes the plain entry instead.
+            const matchingData = qualityData.filter(entry => entry.quality === bestQuality);
+            const preferred = FORCE_AV1
+                ? matchingData.find(entry => !isPremiumEntry(entry))
+                : matchingData.find(isPremiumEntry);
+            const entry = preferred || matchingData[0] || null;
+
+            return {
+                quality: bestQuality,
+                formatId: (entry && entry.formatId) || ''
+            };
+        }
+
+        function applyQualityViaApi(player, choice) {
+            try {
+                if (typeof player.setPlaybackQualityRange === 'function') {
+                    // The same call YouTube's own quality menu makes for a pick, and the
+                    // player only treats a range as locked when the two ends are equal.
+                    if (choice.formatId) {
+                        player.setPlaybackQualityRange(choice.quality, choice.quality, choice.formatId);
+                    } else {
+                        player.setPlaybackQualityRange(choice.quality, choice.quality);
+                    }
+                    return true;
+                }
+            } catch (_) {}
+
+            try {
+                if (typeof player.setPlaybackQuality === 'function') {
+                    player.setPlaybackQuality(choice.quality);
+                    return true;
+                }
+            } catch (_) {}
+
+            return false;
+        }
+
+        /* --- Settings-menu fallback, for a player with no quality API ------- */
+
+        function getSettingsButton(player) {
+            return player && player.querySelector('.ytp-settings-button');
+        }
+
+        function getVisibleMenuItems(player) {
+            return Array.from(player.querySelectorAll('.ytp-panel-menu .ytp-menuitem'))
+                .filter(item => item.getClientRects().length > 0);
+        }
+
+        function closeSettings(player) {
+            const button = getSettingsButton(player);
+            if (button && button.getAttribute('aria-expanded') === 'true') button.click();
+        }
+
+        function parseMenuQuality(item) {
+            const text = normalizeText([
+                item.textContent,
+                item.getAttribute('aria-label')
+            ].filter(Boolean).join(' '));
+            const resolutionMatch = text.match(/(?:^|\s)(\d{3,4})p(?:\d{2,3})?(?=\s|$)/i);
+            if (!resolutionMatch) return null;
+
+            return {
+                item,
+                resolution: Number(resolutionMatch[1]),
+                premium: PREMIUM_RE.test(text),
+                selected: item.getAttribute('aria-checked') === 'true'
+            };
+        }
+
+        function chooseHighestMenuQuality(items) {
+            // This path reads heights out of label text, so it shares the ceiling as a
+            // height rather than through chooseTargetQuality.
+            const ceiling = getCeilingHeight();
+            const choices = items.map(parseMenuQuality).filter(Boolean)
+                .filter(choice => choice.resolution <= ceiling);
+            choices.sort((left, right) => {
+                if (right.resolution !== left.resolution) return right.resolution - left.resolution;
+                const premiumFirst = Number(right.premium) - Number(left.premium);
+                return FORCE_AV1 ? -premiumFirst : premiumFirst;
+            });
+            return choices[0] || null;
+        }
+
+        async function openQualityMenu(player) {
+            const settingsButton = getSettingsButton(player);
+            if (!settingsButton) return false;
+
+            if (settingsButton.getAttribute('aria-expanded') !== 'true') {
+                settingsButton.click();
+                await wait(MENU_WAIT_MS);
+            }
+
+            // Matched by the "720p" it shows as well as by name, so this works in any
+            // interface language.
+            const menuItems = getVisibleMenuItems(player);
+            const qualityEntry = menuItems.find(item => normalizeText(item.textContent).includes('quality')
+                || normalizeText(item.getAttribute('aria-label')).includes('quality'))
+                || menuItems.find(item => {
+                    const content = item.querySelector('.ytp-menuitem-content');
+                    return content && /\b\d{3,4}p\b/i.test(content.textContent || '');
+                });
+            if (!qualityEntry) return false;
+
+            qualityEntry.click();
+            await wait(MENU_WAIT_MS);
+            return true;
+        }
+
+        async function selectHighestQualityViaMenu(player) {
+            if (!await openQualityMenu(player)) {
+                closeSettings(player);
+                return false;
+            }
+
+            const choice = chooseHighestMenuQuality(getVisibleMenuItems(player));
+            if (!choice) {
+                closeSettings(player);
+                return false;
+            }
+
+            if (!choice.selected) choice.item.click();
+            else closeSettings(player);
+            return true;
+        }
+
+        async function selectViaMenuFallback(player, expectedVideoKey) {
+            // Menu not built yet. Don't burn an attempt while the player initialises.
+            if (!getSettingsButton(player)) return;
+
+            menuSelectionRunning = true;
+            attempts += 1;
+            try {
+                if (await selectHighestQualityViaMenu(player) && expectedVideoKey === getVideoKey()) {
+                    markCompleted(expectedVideoKey);
+                }
+            } catch (_) {
+                closeSettings(player);
+            } finally {
+                menuSelectionRunning = false;
+            }
+        }
+
+        /* --- Selection ------------------------------------------------------ */
+
+        function markCompleted(videoKey) {
+            completedVideoKey = videoKey;
+            clearApplyTimers();
+        }
+
+        // One pin per video. Everything after that is the viewer's: a manual pick
+        // has to survive the next pause, resume or rebuffer.
+        function selectHighestQuality() {
+            if (menuSelectionRunning || attempts >= MAX_ATTEMPTS_PER_VIDEO) return;
+            if (!isWatchPage()) return;
+
+            const expectedVideoKey = getVideoKey();
+            const player = getPlayer();
+            if (!player) return;
+
+            if (!hasQualityApi(player)) {
+                selectViaMenuFallback(player, expectedVideoKey);
+                return;
+            }
+
+            // Formats not loaded yet, the player still holds the previous video, or an
+            // ad is on screen: wait for the next scheduled try or player event. None of
+            // these spends an attempt or touches the settings menu.
+            if (!isPresentingMainVideo(player)) return;
+            const playerVideoId = getPlayerVideoId(player);
+            if (playerVideoId && playerVideoId !== expectedVideoKey) return;
+            const choice = chooseTargetQuality(getAvailableQualityLevels(player), getAvailableQualityData(player));
+            if (!choice) return;
+
+            attempts += 1;
+            if (!applyQualityViaApi(player, choice)) return;
+            log('Pinned', choice);
+
+            // After the pin, not before: the player rewrites this record itself when
+            // a pick lands below the top level on offer, and the ceiling, not this
+            // video's pick, is what the next video should boot under.
+            persistPlayerQuality(heightOf(getCeilingQuality()));
+            markCompleted(expectedVideoKey);
+            startGuards(expectedVideoKey, choice.quality);
+        }
+
+        function clearApplyTimers() {
+            applyTimers.forEach(timerId => window.clearTimeout(timerId));
+            applyTimers.clear();
+            activeScheduleKey = '';
+        }
+
+        function scheduleQualitySelection(force) {
+            if (!isWatchPage()) return;
+            const videoKey = getVideoKey();
+            if (completedVideoKey === videoKey || attempts >= MAX_ATTEMPTS_PER_VIDEO) return;
+            if (!force && activeScheduleKey === videoKey) return;
+
+            clearApplyTimers();
+            activeScheduleKey = videoKey;
+            APPLY_DELAYS_MS.forEach(delay => {
+                const timerId = window.setTimeout(() => {
+                    applyTimers.delete(timerId);
+                    selectHighestQuality();
+                    // A round spent without a pick must stop claiming the video is
+                    // scheduled, or the next player event (an ad ending, a slow stream
+                    // finally reaching canplay) is ignored and a load slower than the
+                    // last delay never gets its quality set at all.
+                    if (!applyTimers.size && activeScheduleKey === videoKey) activeScheduleKey = '';
+                }, delay);
+                applyTimers.add(timerId);
+            });
+        }
+
+        /* --- Guards --------------------------------------------------------- */
+
+        function startGuards(videoKey, quality) {
+            startFrameGuard(videoKey, quality);
+            startStallGuard(videoKey, quality);
+        }
+
+        // Asks for the best level the ceiling now allows. Callers lower the ceiling
+        // first, so this only ever moves down, and it restarts the guards there.
+        function stepDown(player, guard, why) {
+            if (!hasQualityApi(player)) return;
+
+            const choice = chooseTargetQuality(getAvailableQualityLevels(player), getAvailableQualityData(player));
+            if (!choice || heightOf(choice.quality) >= heightOf(guard.quality)) return;
+            try {
+                console.info('[CrystalClear] ' + why + ' at ' + guard.quality + '; stepping down to ' + choice.quality + '.');
+            } catch (_) {}
+            if (!applyQualityViaApi(player, choice)) return;
+            persistPlayerQuality(heightOf(getCeilingQuality()));
+            startGuards(guard.videoKey, choice.quality);
+        }
+
+        // True while the main video is playing at the level this guard pinned, which
+        // is also what keeps both guards off a manual pick and off ads.
+        function isAtGuardedLevel(player, quality) {
+            if (!isPresentingMainVideo(player)) return false;
+            try {
+                if (typeof player.getPlaybackQuality === 'function' && player.getPlaybackQuality() !== quality) return false;
+            } catch (_) {
+                return false;
+            }
+            return true;
+        }
+
+        /* --- Frame guard ---------------------------------------------------- */
+
+        function readFrameCounts(video) {
+            try {
+                const quality = video.getVideoPlaybackQuality();
+                return { total: quality.totalVideoFrames, dropped: quality.droppedVideoFrames };
+            } catch (_) {
+                return null;
+            }
+        }
+
+        function isInViewport(element) {
+            if (typeof element.getBoundingClientRect !== 'function') return true;
+            const rect = element.getBoundingClientRect();
+            return rect.width > 0 && rect.bottom > 0 && rect.top < (window.innerHeight || Infinity);
+        }
+
+        // Only frames rendered while the stream is visibly playing at the guarded
+        // level count. Paused, seeking, sped-up, background-tab, scrolled-away, ad
+        // and mid-switch intervals all inflate droppedVideoFrames for reasons that
+        // have nothing to do with decode speed, so they re-baseline instead of
+        // being measured.
+        function isMeasurable(player, video, quality) {
+            if (!player || !video || typeof video.getVideoPlaybackQuality !== 'function') return false;
+            if (video.paused || video.seeking || video.playbackRate > 1) return false;
+            if (document.visibilityState === 'hidden') return false;
+            if (!isInViewport(video)) return false;
+            return isAtGuardedLevel(player, quality);
+        }
+
+        function stopFrameGuard() {
+            if (!frameGuard) return;
+            window.clearTimeout(frameGuard.timer);
+            frameGuard = null;
+        }
+
+        function startFrameGuard(videoKey, quality) {
+            stopFrameGuard();
+            if (!FRAME_GUARD || heightOf(quality) < FRAME_GUARD_MIN_HEIGHT) return;
+            frameGuard = {
+                videoKey,
+                quality,
+                frames: 0,
+                dropped: 0,
+                samples: 0,
+                baseline: null,
+                video: null,
+                timer: window.setTimeout(sampleFrameGuard, FRAME_GUARD_SAMPLE_MS)
+            };
+        }
+
+        function sampleFrameGuard() {
+            const guard = frameGuard;
+            if (!guard) return;
+            guard.timer = 0;
+            guard.samples += 1;
+            if (guard.videoKey !== getVideoKey() || guard.samples > FRAME_GUARD_MAX_SAMPLES) {
+                frameGuard = null;
+                return;
+            }
+
+            const player = getPlayer();
+            const video = getVideoElement();
+            const counts = isMeasurable(player, video, guard.quality) ? readFrameCounts(video) : null;
+            if (counts && guard.baseline && guard.video === video) {
+                const frames = counts.total - guard.baseline.total;
+                const dropped = counts.dropped - guard.baseline.dropped;
+                // The counters restart when the element loads a new stream; a
+                // negative delta is that, not a measurement.
+                if (frames > 0 && dropped >= 0 && dropped <= frames) {
+                    guard.frames += frames;
+                    guard.dropped += dropped;
+                }
+            }
+            guard.baseline = counts;
+            guard.video = video;
+
+            if (guard.frames >= FRAME_GUARD_MIN_FRAMES) {
+                frameGuard = null;
+                if (guard.dropped / guard.frames > FRAME_GUARD_DROP_RATIO) {
+                    recordFrameFailure(heightOf(guard.quality));
+                    stepDown(player, guard, Math.round(100 * guard.dropped / guard.frames) + '% of frames dropped');
+                }
+                return;
+            }
+            guard.timer = window.setTimeout(sampleFrameGuard, FRAME_GUARD_SAMPLE_MS);
+        }
+
+        // One bad measurement steps this page down at once, but only a second one,
+        // on a later page load, is remembered for the machine: a single stutter while
+        // something else hogged the CPU should not cost a month of 1440p.
+        function recordFrameFailure(height) {
+            frameCapHeight = Math.min(frameCapHeight, height);
+            try {
+                const saved = JSON.parse(localStorage.getItem(FRAME_CAP_KEY) || 'null');
+                const strikes = (saved && saved.height === height && saved.until > Date.now())
+                    ? (Number(saved.strikes) || 0) + 1
+                    : 1;
+                localStorage.setItem(FRAME_CAP_KEY, JSON.stringify({
+                    height,
+                    strikes,
+                    until: Date.now() + FRAME_CAP_TTL_MS
+                }));
+            } catch (_) {}
+        }
+
+        /* --- Stall guard ---------------------------------------------------- */
+
+        function stopStallGuard() {
+            if (!stallGuard) return;
+            window.clearTimeout(stallGuard.timer);
+            stallGuard = null;
+        }
+
+        function startStallGuard(videoKey, quality) {
+            stopStallGuard();
+            if (!STALL_GUARD || heightOf(quality) <= STALL_FLOOR_HEIGHT) return;
+            stallGuard = {
+                videoKey,
+                quality,
+                graceUntil: Date.now() + STALL_GRACE_MS,
+                stalledAt: 0,
+                strikes: [],
+                timer: 0
+            };
+        }
+
+        // Seeks, pauses and background tabs all wait for data for reasons that say
+        // nothing about the link.
+        function isStallCountable(guard) {
+            const player = getPlayer();
+            const video = getVideoElement();
+            if (!player || !video || guard.videoKey !== getVideoKey()) return false;
+            if (video.paused || video.seeking || document.visibilityState === 'hidden') return false;
+            return isAtGuardedLevel(player, guard.quality);
+        }
+
+        function handleStallStart() {
+            const guard = stallGuard;
+            if (!guard || guard.stalledAt || !isStallCountable(guard)) return;
+            guard.stalledAt = Date.now();
+            // A stall that never ends has no `playing` to report it. One that starts
+            // inside the grace period only counts for what it runs on past it.
+            guard.timer = window.setTimeout(handleLongStall, Math.max(guard.graceUntil - guard.stalledAt, 0) + STALL_LONG_MS);
+        }
+
+        function handleLongStall() {
+            const guard = stallGuard;
+            if (!guard || !guard.stalledAt) return;
+            guard.stalledAt = 0;
+            guard.timer = 0;
+            if (isStallCountable(guard)) stepDownForStalls(guard, 'A long stall');
+        }
+
+        function handleStallEnd() {
+            const guard = stallGuard;
+            if (!guard || !guard.stalledAt) return;
+            const stalledAt = guard.stalledAt;
+            const now = Date.now();
+            guard.stalledAt = 0;
+            window.clearTimeout(guard.timer);
+            guard.timer = 0;
+            if (now - stalledAt < STALL_MIN_MS || stalledAt < guard.graceUntil) return;
+            // Asked again at the end: this `playing` may be an ad, a manual pick or the
+            // next video starting.
+            if (!isStallCountable(guard)) return;
+
+            guard.strikes = guard.strikes.filter(at => now - at < STALL_WINDOW_MS);
+            guard.strikes.push(now);
+            if (guard.strikes.length >= STALL_STRIKES) stepDownForStalls(guard, 'Repeated stalls');
+        }
+
+        function handleStallCancel() {
+            const guard = stallGuard;
+            if (!guard || !guard.stalledAt) return;
+            guard.stalledAt = 0;
+            window.clearTimeout(guard.timer);
+            guard.timer = 0;
+        }
+
+        function stepDownForStalls(guard, why) {
+            const height = heightOf(guard.quality);
+            try {
+                localStorage.setItem(STALL_CAP_KEY, JSON.stringify({
+                    height: Math.min(getStallCapHeight(), height),
+                    until: Date.now() + STALL_CAP_TTL_MS
+                }));
+            } catch (_) {}
+            stallGuard = null;
+            stepDown(getPlayer(), guard, why);
+        }
+
+        /* --- Wiring --------------------------------------------------------- */
+
+        function handleVideoChange() {
+            const nextVideoKey = getVideoKey();
+            const changed = nextVideoKey !== currentVideoKey;
+            if (changed) {
+                currentVideoKey = nextVideoKey;
+                completedVideoKey = '';
+                attempts = 0;
+                menuSelectionRunning = false;
+                attachVideoListeners();
+                installObserver();
+            }
+            scheduleQualitySelection(changed);
+        }
+
+        function attachVideoListeners() {
+            const video = getVideoElement();
+            if (!video || video === watchedVideo) return;
+
+            if (removeVideoListeners) removeVideoListeners();
+            watchedVideo = video;
+
+            const handlers = {
+                loadedmetadata: handleVideoChange,
+                loadeddata: handleVideoChange,
+                canplay: handleVideoChange,
+                playing: () => {
+                    handleVideoChange();
+                    handleStallEnd();
+                },
+                waiting: handleStallStart,
+                seeking: handleStallCancel,
+                pause: handleStallCancel
+            };
+            Object.keys(handlers).forEach(name => video.addEventListener(name, handlers[name], { passive: true }));
+
+            removeVideoListeners = () => {
+                Object.keys(handlers).forEach(name => video.removeEventListener(name, handlers[name]));
+                if (watchedVideo === video) watchedVideo = null;
+            };
+        }
+
+        function getObservationRoot() {
+            return document.querySelector('#player')
+                || document.querySelector('ytd-watch-flexy')
+                || document.body
+                || document.documentElement;
+        }
+
+        function installObserver() {
+            if (observer) observer.disconnect();
+
+            // Off the watch page there is no #player and no ytd-watch-flexy, so the root
+            // falls back to <body> and every card the infinite feed appends fires the
+            // callback. Nothing needs observing until a player exists.
+            if (!isWatchPage()) {
+                observer = null;
+                return;
+            }
+
+            const root = getObservationRoot();
+            if (!root) return;
+
+            // subtree:true is not optional: #movie_player is a grandchild of #player,
+            // so a childList-only observer would miss the player remount and the
+            // ad -> content <video> swap. YouTube mutates this subtree about once a
+            // second by rewriting .ytp-time-current, which adds a Text node, so the
+            // nodeType check throws that whole class away before any timer work.
+            observer = new MutationObserver(records => {
+                for (const record of records) {
+                    for (const node of record.addedNodes) {
+                        if (!node || node.nodeType !== 1) continue;
+                        const carriesVideo = node.tagName === 'VIDEO'
+                            || (typeof node.querySelector === 'function' && node.querySelector('video'));
+                        if (!carriesVideo) continue;
+                        window.clearTimeout(observerTimer);
+                        observerTimer = window.setTimeout(() => {
+                            observerTimer = 0;
+                            attachVideoListeners();
+                        }, OBSERVER_DEBOUNCE_MS);
+                        return;
+                    }
+                }
+            });
+            observer.observe(root, { childList: true, subtree: true });
+        }
+
+        function logPlaybackStats() {
+            try {
+                const video = getVideoElement();
+                const player = getPlayer();
+                if (video && player && typeof player.getStatsForNerds === 'function') {
+                    const stats = player.getStatsForNerds();
+                    const frames = readFrameCounts(video);
+                    log({
+                        codecs: stats.codecs,
+                        bandwidth: stats.bandwidth_kbps,
+                        buffer: stats.buffer_health_seconds,
+                        quality: player.getPlaybackQuality(),
+                        ceiling: getCeilingQuality(),
+                        dropped: frames && frames.dropped,
+                        total: frames && frames.total
+                    });
+                }
+            } catch (_) {}
+            window.setTimeout(logPlaybackStats, DEBUG_INTERVAL_MS);
+        }
+
+        function start() {
+            currentVideoKey = getVideoKey();
+            attachVideoListeners();
+            installObserver();
+            scheduleQualitySelection(true);
+            if (DEBUG) window.setTimeout(logPlaybackStats, DEBUG_INTERVAL_MS);
+        }
+
+        // On document only: these bubble, so also binding window would run every
+        // handler twice per navigation.
+        ['yt-navigate-finish', 'yt-page-data-updated'].forEach(eventName => {
+            document.addEventListener(eventName, handleVideoChange, { passive: true });
+        });
+        window.addEventListener('popstate', handleVideoChange, { passive: true });
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', start, { once: true });
+        } else {
+            start();
+        }
     }
 })();
