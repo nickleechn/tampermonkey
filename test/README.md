@@ -59,9 +59,9 @@ moves the URL as a browser does. `$QS_SCRIPT` runs another build. The checks:
 - **Shorts.** A Short is replaced with the watch page on a direct load (www
   and m.), on a click (ahead of the router; modified, middle and
   already-handled clicks pass through), and on an in-page route.
-- **CrystalClear injection.** CrystalClear goes into YouTube's page world
+- **Page-world injection.** The YouTube script goes into the page's world
   exactly once, and never into live chat.
-- **Per-site switch.** It turns off the redirect, the CSS and CrystalClear.
+- **Per-site switch.** It turns off the redirect, the CSS and the page-world script.
   It sits in the menu only on a matched site, and survives "Forget this site".
 - **Status.** It names the site tweaks, and the zero-hit hint names Chrome's
   preloading holdback and `--disable-features=PreloadingConfig`.
@@ -169,50 +169,22 @@ Safari, so check Stats for nerds there after a pre-roll.
 
 No browser required.
 
-## `crystalclear-behaviour.js` — headless, current
+## `youtube-behaviour.js` — headless, current
 
 ```bash
-node test/crystalclear-behaviour.js
+node test/youtube-behaviour.js
 ```
 
-Since Quicksilver 5.0.0, CrystalClear ships inside `Quicksilver.js`, which
-injects it into YouTube's page world. By default the suite runs `Quicksilver.js`
-at document-start on a watch page and takes the script it injects. Every check
-below then runs against that script, so the copy users get is the copy tested.
-Six checks cover the injection itself:
+Runs `Quicksilver.js` at document-start on a YouTube URL and tests the script it
+injects against YouTube's own `ytcfg` bootstrap. The AV1 flags reach every player
+config whichever side of the bootstrap the script lands on; the script is
+injected once, only on YouTube, never in live chat or with the site switch off;
+nothing calls the player's quality API; and the 4K preference 5.0.0 saved in
+`yt-player-quality` is deleted once, so a later manual pick is kept.
 
-- exactly one self-invoking `crystalClearPageWorld` script on a watch page, and
-  on every other YouTube page, so it is already in place before an in-page hop
-  to a watch page
-- nothing off YouTube, lookalike hosts included
-- nothing with the per-site switch off
-- nothing in live chat
-
-`CyrstalClear.js` 2.1 is a stub that does nothing. `$CC_SCRIPT` pointed at
-`CyrstalClear.js` from 2.0 or earlier runs it standalone, as before; 2.0 still
-passes all 112 of its checks.
-
-Evaluates the script against a stubbed DOM, with a virtual clock behind
-both timers and `Date.now()`, and asserts what 2.0 rests on, read out of YouTube's
-own player (`base.js` 11a45ffb) and checked against it: the two AV1 flags reach
-every player config whichever side of the page's `var ytcfg` the script lands on;
-the pick is pinned under the ceiling on both the API and menu paths, plain over
-Premium while AV1 is forced; a video gets one pin, so a manual pick survives the
-next `playing`; only watch pages are pinned, and never during an ad or while the
-player holds the outgoing video; `yt-player-quality` holds the ceiling in
-YouTube's current shape and never ages out; and the frame and stall guards step
-down one level, measure only what they should, and remember what they should.
-
-`$CC_SCRIPT` runs another build, e.g. 1.1, to see what it fails. Removing each
-guard from the script in turn fails at least one check. The two header checks
-read Quicksilver's header for a Quicksilver build: `@run-at document-start`,
-`@grant GM_addElement`, and its own update URL.
-
-The stubs can't show what the real player does. These came from Chromium 156
-against real YouTube, and are in the 2.0 pull request rather than in a test,
-because a logged-out headless browser only gets about 60 s of media per load:
-the codec at each level, `getAvailableQualityData()` listing the ad's formats
-during a pre-roll, and a pre-roll sometimes sending 4K to VP9.
+It replaces `crystalclear-behaviour.js`, which mostly tested the quality pin and
+guards that 5.1.0 removed. No headless check can show that the player honours the
+flags; Stats for nerds should show `av01`.
 
 ## `quicksilver-chrome/run.js` — real Chrome, current
 
@@ -259,7 +231,12 @@ with a source is left alone; a `sizes="auto"` hero fetches no bigger candidate;
 and `font-display` reaches the `FontFace`. 9 of the 13 fail against the first
 4.3.0 commit (`9b66f859`).
 
-28 checks, all passing on Chromium 156. The first 15 also pass on Chrome 153, and
+5.1.0 adds 3 checks and a `/manual.pdf?v=2` link to the refused ones: a page whose
+`<base href>` is another origin still prefetches its own links and not that
+origin's, and `rel=next` to another origin is not fetched on sight. Against 5.0.0
+those 3 fail, and so do both action-link checks.
+
+31 checks, all passing on Chrome 159. The original 28 passed on Chromium 156. The first 15 also pass on Chrome 153, and
 4 of those fail against 4.2.0: the three Soft Navigations checks, and the
 page-load hero, which 4.2.0 dropped when injected before `<html>` existed (as
 CDP does).

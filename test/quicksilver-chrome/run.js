@@ -237,7 +237,8 @@ const SENSITIVE = [
     ['logoff', '/Account/LogOff'],
     ['vote', '/vote?id=1&how=up&auth=abc123'],
     ['cart', '/remove-from-cart/5'],
-    ['download', '/files/report', ' download']
+    ['download', '/files/report', ' download'],
+    ['pdfquery', '/files/manual.pdf?v=2']
 ];
 const SENSITIVE_LINKS = SENSITIVE.map(([id, href, extra]) => `<a id=${id} href="${href}"${extra || ''}>${id}</a>`).join('\n');
 
@@ -304,6 +305,50 @@ async function rulesParse(chrome) {
     } finally {
         await page.close();
         srv.close();
+    }
+}
+
+// <base href> decides what a rule's '/*' means, so on a page whose base is
+// another origin the same-origin rules used to match that origin's links.
+async function foreignBase(chrome) {
+    const other = await startServer({});
+    const routes = {};
+    const self = await startServer(routes);
+    routes['/'] = doc(`<a id=own href="${self.origin}/own">own</a><a id=foreign href="/foreign">foreign</a>`)
+        .replace('<head>', `<head><base href="${other.origin}/">`);
+    const page = await chrome.newPage();
+    try {
+        await page.goto(self.origin + '/');
+        await sleep(300);
+        await page.hover('#own', 400);
+        await sleep(300);
+        await page.hover('#foreign', 400);
+        await sleep(500);
+        check('<base> on another origin: own links are still prefetched on hover', self.hits('/own').length > 0,
+            self.hits('/own').length + ' request(s)');
+        check('<base> on another origin: that origin is not contacted on hover', other.hits('/foreign').length === 0,
+            other.hits('/foreign').length + ' request(s)');
+    } finally {
+        await page.close();
+        self.close();
+        other.close();
+    }
+}
+
+async function crossOriginNext(chrome) {
+    const other = await startServer({});
+    const srv = await startServer({ '/': doc(`<a rel=next href="${other.origin}/page-2">Next</a>`) });
+    const page = await chrome.newPage();
+    try {
+        await page.goto(srv.origin + '/');
+        await sleep(1200);
+        const tried = page.attempts().filter(a => a.url.startsWith(other.origin));
+        check('rel=next to another origin is not prerendered on sight', tried.length === 0 && other.log.length === 0,
+            tried.map(a => a.action + ' ' + a.reason).join(', ') || other.log.length + ' request(s)');
+    } finally {
+        await page.close();
+        srv.close();
+        other.close();
     }
 }
 
@@ -702,7 +747,7 @@ async function fontDisplay(chrome) {
     const chrome = await launchChrome();
     console.log(`Quicksilver ${VERSION} on ${chrome.browser}\n`);
     try {
-        for (const run of [rulesParse, sensitiveRefused, hoverServesNavigation, pointerdownPrerenders,
+        for (const run of [rulesParse, foreignBase, crossOriginNext, sensitiveRefused, hoverServesNavigation, pointerdownPrerenders,
             trustedTypes, strictCspFallback, spaDetection, slowRouterSoftNav, softRouteHero, hardHero,
             deferredCommit, bfcacheRewarm, referrerPolicies, lazyEmptyMedia, sizesAutoHero, fontDisplay]) {
             try {

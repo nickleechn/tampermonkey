@@ -461,6 +461,9 @@ const transOf = h => JSON.parse(h.store.get('tm-qs-transitions::https://site.tes
         'tm-cache-lru-metadata': '{"a":1}',
         'tm-cache-stats': '{"hits":9}'
     } });
+    check('migration stays off the document-start path',
+        mig.sandbox.localStorage.getItem('tm-cache-stats') !== null);
+    mig.load();
     await wait(20);
     check('CV preference migrates from localStorage into GM storage',
         mig.store.get('tm-qs-content-visibility::https://site.test') === '1');
@@ -501,7 +504,7 @@ const transOf = h => JSON.parse(h.store.get('tm-qs-transitions::https://site.tes
     bl.domReady();
     await wait(20);
     const blRules = bl.blanketRules();
-    const sameOrigin = blRules && blRules.prefetch.find(r => JSON.stringify(r.where).includes('{"href_matches":"/*"}'));
+    const sameOrigin = blRules && blRules.prefetch.find(r => JSON.stringify(r.where).includes('{"href_matches":"https://site.test/*"}'));
     check('blanket rules install at DOMContentLoaded, before load', Boolean(blRules));
     check('same-origin prefetch is eager', Boolean(sameOrigin) && sameOrigin.eagerness === 'eager');
     const blText = JSON.stringify(blRules || {});
@@ -509,7 +512,7 @@ const transOf = h => JSON.parse(h.store.get('tm-qs-transitions::https://site.tes
         blText.includes("a[href*='/vote' i]") && blText.includes("a[href^='hide' i]"));
     check('declarative excludes cover CSRF-token query strings',
         blText.includes("a[href*='auth=' i]") && blText.includes("a[href*='sesskey' i]"));
-    const crossOrigin = blRules && blRules.prefetch.find(r => JSON.stringify(r.where).includes('{"not":{"href_matches":"/*"}}'));
+    const crossOrigin = blRules && blRules.prefetch.find(r => JSON.stringify(r.where).includes('{"not":{"href_matches":"https://site.test/*"}}'));
     check('cross-origin links prefetch on pointerdown', Boolean(crossOrigin) && crossOrigin.eagerness === 'conservative');
 
     const blMod = build({ connection: MODERATE });
@@ -1442,15 +1445,15 @@ const transOf = h => JSON.parse(h.store.get('tm-qs-transitions::https://site.tes
 
     // YouTube: a Short goes to the normal player.
     const shortLoad = siteBuild('www.youtube.com', { pathname: '/shorts/abcDEF12345' });
-    check('a Short loaded directly is replaced with the watch page, before CrystalClear goes in',
+    check('a Short loaded directly is replaced with the watch page, before the AV1 script goes in',
         shortLoad.replaced[0] === 'https://www.youtube.com/watch?v=abcDEF12345' && shortLoad.cap.pageScripts().length === 0,
         shortLoad.replaced.join(',') || 'not replaced');
     const mobileShort = siteBuild('m.youtube.com', { pathname: '/shorts/abcDEF12345' });
     check('m.youtube.com too', mobileShort.replaced[0] === 'https://m.youtube.com/watch?v=abcDEF12345');
 
     const yt = siteBuild('www.youtube.com', { pathname: '/' });
-    check('YouTube gets CrystalClear in its page world, once', yt.cap.pageScripts().length === 1
-        && yt.cap.pageScripts()[0].startsWith('(function crystalClearPageWorld()'), 'scripts=' + yt.cap.pageScripts().length);
+    check('YouTube gets the AV1 script in its page world, once', yt.cap.pageScripts().length === 1
+        && yt.cap.pageScripts()[0].startsWith('(function preferAv1PageWorld()'), 'scripts=' + yt.cap.pageScripts().length);
     check('YouTube gets the Shorts CSS', yt.cap.styles().join('').includes('ytd-rich-shelf-renderer[is-shorts]'));
     check('nothing is redirected off a Short', yt.replaced.length === 0);
 
@@ -1481,7 +1484,7 @@ const transOf = h => JSON.parse(h.store.get('tm-qs-transitions::https://site.tes
     // The per-site switch.
     const offKey = 'tm-qs-site-off::https://www.youtube.com';
     const off = siteBuild('www.youtube.com', { pathname: '/shorts/abcDEF12345', gm: { [offKey]: '1' } });
-    check('switched off: no redirect, no CSS, no CrystalClear',
+    check('switched off: no redirect, no CSS, no AV1 script',
         off.replaced.length === 0 && off.cap.styles().length === 0 && off.cap.pageScripts().length === 0);
     const toggleLabel = 'Quicksilver: Site tweaks on/off (this site)';
     check('the switch is in the menu on a matched site, and only there',
