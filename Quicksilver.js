@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Quicksilver
 // @namespace    http://tampermonkey.net/
-// @version      5.1.0
+// @version      5.1.1
 // @description  Chrome-only: connection-tiered Speculation Rules prefetch/prerender, learned LCP preload (client-side routes too) + origin preconnect, navigation-transition prediction, lazy hints for media that starts empty, opt-in content-visibility — plus site tweaks: YouTube (AV1 preferred; Shorts hidden), Amazon (canonical product links, sponsored hidden), rednote (login wall), IT之家.
 // @author       You
 // @match        *://*/*
@@ -17,6 +17,10 @@
 // @noframes
 // ==/UserScript==
 
+// 5.1.1 — Status shows the protocol this page loaded over: HTTP/3 (QUIC),
+// HTTP/2 or HTTP/1.1. It only reports: Chrome picks the protocol below
+// anything a userscript can reach, so nothing here blocks or prefers QUIC.
+//
 // 5.1.0 — YouTube picks its own quality again; reviewed against Chrome 159.
 //
 // - Forced YouTube quality is gone: the pin at up to 4K, the settings-menu
@@ -2723,6 +2727,20 @@
     // matter most: working-but-nothing-learned-yet, and switched-off. Each
     // feature now says which of the three it is.
 
+    // The document only. Its images, scripts and video often come from other
+    // hosts, each with a protocol of its own.
+    function pageProtocol() {
+        let protocol = '';
+        try {
+            const nav = performance.getEntriesByType('navigation')[0];
+            protocol = (nav && nav.nextHopProtocol) || '';
+        } catch (_) {}
+        if (!protocol) return 'not reported by Chrome for this load';
+        if (/^h3\b/.test(protocol)) return 'HTTP/3 over QUIC (' + protocol + ')';
+        if (protocol === 'h2') return 'HTTP/2, not QUIC (h2)';
+        return protocol + ', not QUIC';
+    }
+
     function statusReport() {
         const tier = getConnectionTier();
         const tierName = { 1: 'slow', 2: 'moderate', 3: 'fast' }[tier] || 'unknown';
@@ -2810,6 +2828,7 @@
         lines.push('  Navigation sources         ' + (transitions ? Object.keys(transitions).length : 0));
         lines.push('  Median LCP                 ' + lcpText);
         lines.push('  Connection                 ' + tierName + ' (' + ((conn && conn.effectiveType) || 'unknown') + ')');
+        lines.push('  Page loaded over           ' + pageProtocol());
 
         const siteStats = readStore(STATS_KEY);
         const allStats = hasGmStorage ? readAllStats() : null;

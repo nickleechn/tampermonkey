@@ -1499,6 +1499,13 @@ const transOf = h => JSON.parse(h.store.get('tm-qs-transitions::https://site.tes
     // Status.
     const statusOf = env => { env.menu.get('Quicksilver: Status')(); return env.alerts[env.alerts.length - 1] || ''; };
     check('Status names the site tweaks in use', /Site tweaks \(amazon\)\n\s+product links rewritten/.test(statusOf(siteBuild('www.amazon.com.au', { pathname: '/s' }))));
+    const protocolLine = navEntries => (/Page loaded over +(.*)/.exec(statusOf(build({ navEntries }))) || [])[1];
+    for (const [protocol, expected] of [['h3', 'HTTP/3 over QUIC (h3)'], ['h2', 'HTTP/2, not QUIC (h2)'],
+        ['http/1.1', 'http/1.1, not QUIC'], ['', 'not reported by Chrome for this load']]) {
+        check('Status names the page protocol: ' + (protocol || 'none given'),
+            protocolLine([{ type: 'navigate', nextHopProtocol: protocol }]) === expected);
+    }
+    check('Status copes with no navigation entry', protocolLine([]) === 'not reported by Chrome for this load');
     check('Status says when a site has none', /Site tweaks\n\s+none for this site/.test(statusOf(build())));
     check('Status says when they are off', /Site tweaks \(youtube\)\n\s+off for this origin/.test(statusOf(siteBuild('www.youtube.com', { pathname: '/', gm: { [offKey]: '1' } }))));
     const heldBack = build({ gm: { 'tm-qs-stats::https://site.test': JSON.stringify({ nav: { miss: 12 } }), 'tm-qs-stats-all': JSON.stringify({ nav: { miss: 40 } }) } });

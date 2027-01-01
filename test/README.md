@@ -68,6 +68,9 @@ moves the URL as a browser does. `$QS_SCRIPT` runs another build. The checks:
 - **Early injection.** Before `<html>` exists, the site style waits for it
   and goes in once.
 
+5.1.1 adds 5 checks that Status names the page's protocol (`h3`, `h2`, HTTP/1.1)
+and says so when Chrome doesn't report one.
+
 Against 4.3.0, 15 of the first 23 fail. The other 8 are refusals that 4.3.0
 makes by doing nothing. The suite then stops at the per-site switch, which
 4.3.0 doesn't have. Each new guard was also mutation-checked: removing it fails
